@@ -71,7 +71,11 @@ the card and writes each decision to `E:\linux\autoboot.log`:
 - `autoboot-once` is for unattended tests: from Linux,
   `echo 40 > /card/linux/autoboot-once; reboot` comes back to Linux. A Linux that fails to come up
   resets the phone into Symbian, and it stays there (the file is already gone), so there is no boot loop.
-- Starting LinuxE72 from the menu boots Linux at once, as before. The first run after power-on is told
-  apart by a marker on Symbian's RAM drive `D:` and by the time (the first 2 minutes).
+- Starting LinuxE72 from the menu boots Linux at once, as before. The two are told apart by who started
+  the process: from the menu it is Symbian's application server (AppArc, SID `10003a3f`).
+- Install LinuxE72 to the phone memory (C:): the startup item names `c:\sys\bin\…`. If the installer
+  did not put the startup item into the starter's folder, the first start from the menu copies it
+  there from the app's own folder. `autoboot.log` shows for every run who started it and whether the
+  startup item is in place.
 - In Linux, the desktop e72shell starts by itself (init, `e72_gui` in `init.sh`). "Exit to console" in its
   menu leaves it; a crash restarts it. `e72.nogui` on the kernel command line keeps the console.
