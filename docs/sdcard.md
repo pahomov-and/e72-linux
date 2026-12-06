@@ -72,7 +72,12 @@ the card and writes each decision to `E:\linux\autoboot.log`:
   `echo 40 > /card/linux/autoboot-once; reboot` comes back to Linux. A Linux that fails to come up
   resets the phone into Symbian, and it stays there (the file is already gone), so there is no boot loop.
 - Starting LinuxE72 from the menu boots Linux at once, as before. The two are told apart by who started
-  the process: from the menu it is Symbian's application server (AppArc, SID `10003a3f`).
+  the process (checked on the phone): at boot Symbian's starter (SID `100059c9`), from the menu the menu
+  app (`101f4cd2`).
+- The loader also turns the radio off before the handoff (MTC RF_INACTIVE), so Symbian's offline
+  profile is no longer needed: from the "General" profile the modem registered and mobile data came up,
+  with the DSP idle at the handoff (clean MDI queues). Linux turns the radio on again.
+- A test round trip (`autoboot-once`, `reboot`, back in Linux) takes about 2 minutes.
 - Install LinuxE72 to the phone memory (C:): the startup item names `c:\sys\bin\…`. If the installer
   did not put the startup item into the starter's folder, the first start from the menu copies it
   there from the app's own folder. `autoboot.log` shows for every run who started it and whether the
