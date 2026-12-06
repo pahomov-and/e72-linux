@@ -458,4 +458,4 @@ reinstalling `linuxe72.sis`).
 3. Wi-Fi manager + wpa_supplicant autostart + DHCP.
 4. Time: NTP; then passing the time from Symbian via the loader.
 5. Cursor: mode A; in parallel — research of the optical sensor (B).
-6. GUI autostart at boot, settings (brightness, time zone, screen blanking).
+6. ~~GUI autostart at boot~~ (done 2026-12-07, `e72_gui` in init.sh; see sdcard.md, automatic boot), settings (brightness, time zone, screen blanking).

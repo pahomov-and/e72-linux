@@ -231,7 +231,10 @@ step_sis() {
 	(
 		export PATH="$R/tools/podman-shim:$PATH"
 		export STAGE="$R/driver/stage-e5" LDD_SRC=e5boot_ldd.cpp NO_BLOBS=1
-		ENSYMBLE_NORUN=1 RB_DEFS="-DRB_IMAGE_BOOT -DRB_E5 -DRB_E5_ISAH -DRB_E72 -DRB_LOGPHYS=0x17000000u" \
+		# AUTOSTART: Symbian's startup list runs LinuxE72 at every boot; it boots Linux only when
+		# E:\linux\autoboot (asks, Linux after 10 s) or E:\linux\autoboot-once (no question) is there
+		ENSYMBLE_NORUN=1 AUTOSTART=1 \
+		RB_DEFS="-DRB_IMAGE_BOOT -DRB_E5 -DRB_E5_ISAH -DRB_E72 -DRB_AUTOSTART -DRB_LOGPHYS=0x17000000u" \
 			CAPTION=LinuxE72 ICON=../../../driver/sis/linuxe5.svg ./build_app.sh linuxe72 boot_app.cpp 0xe1000072
 		RB_DEFS="-DRB_E5 -DRB_LOGPHYS=0x17000000u" CAPTION=e72logs ./build_app.sh e72logs ramread_app.cpp 0xe1000074
 		RB_DEFS="-DRB_E5 -DRB_LOGPHYS=0x17000000u" CAPTION=e72dump ./build_app.sh e72dump e72dump_app.cpp 0xe1000076

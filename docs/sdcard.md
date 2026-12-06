@@ -53,3 +53,25 @@ name. Card partitions mounted on the host are unmounted by the script itself.
 4. Network: `wifi scan` → `wifi '<SSID>' '<password>'`, then `apk update && apk add <package>`.
 
 The root password on the rootfs is not set (Alpine: locked). To log in over ssh: `passwd`, then `ssh-server on`.
+
+## Booting into Linux automatically (dual boot)
+
+LinuxE72 registers itself in Symbian's startup list (`private\101f875a\import\[e1000072].rsc` in
+`linuxe72.sis`), so Symbian's starter runs it at every boot. That first run decides from two files on
+the card and writes each decision to `E:\linux\autoboot.log`:
+
+| File on the card | At power-on |
+|---|---|
+| none | nothing happens: Symbian stays (the default) |
+| `E:\linux\autoboot` | after the wait, a "Boot Linux?" query: **Linux** / **Symbian**; Linux after 10 s without an answer |
+| `E:\linux\autoboot-once` | the file is deleted, then Linux boots without a question |
+
+- Either file may contain the seconds after power-on to wait first (default 40): Symbian brings the
+  modem and the radio up before the handoff.
+- `autoboot-once` is for unattended tests: from Linux,
+  `echo 40 > /card/linux/autoboot-once; reboot` comes back to Linux. A Linux that fails to come up
+  resets the phone into Symbian, and it stays there (the file is already gone), so there is no boot loop.
+- Starting LinuxE72 from the menu boots Linux at once, as before. The first run after power-on is told
+  apart by a marker on Symbian's RAM drive `D:` and by the time (the first 2 minutes).
+- In Linux, the desktop e72shell starts by itself (init, `e72_gui` in `init.sh`). "Exit to console" in its
+  menu leaves it; a crash restarts it. `e72.nogui` on the kernel command line keeps the console.
