@@ -1,0 +1,80 @@
+From: e72-linux
+Subject: [PATCH] e5rt: E72 - let the firmware's 32 kHz clock run (GPRS T3192 never expired)
+
+upstream's prepare.py patches the "c6033340 timer helper" to bx lr. On the E72 (E72_C6033340_HELPER,
+c63bf592) that froze the firmware's 64-bit 32 kHz sum at its Symbian value, so the ms clock c63c19c8
+(c63bf5ee: sum * 1e6 / 32768 / 1000 / 5, 143 callers) stood still. The GPRS MAC timer list of task 6
+(c6428fac) then saw "now" fixed and re-armed T3192 (OS id 0x47, 108 ticks) every 540 ms for ever:
+after a downlink TBF the phone never went back to packet idle (no f0/46 + f0/02 CCCH), so every
+GMM step that needs a new uplink TBF (Attach Complete, PDP activation, detach) stalled.
+Found in a flight recording replay (rec/002): list c683ea44 "now" 62785 ms from vt 180.456 to
+182.246 s, entry deadline 63326.
+- E72: the helper is no longer patched (E5 unchanged);
+- sim_runtime.c counter(): the 32 kHz counter at c6033350 goes on from the last count the helper
+  saw under Symbian (E72_CLK32_LAST = c6832d88, the helper's literal c63bf694; the E72 twin of
+  upstream's E6 c6826f78), so the helper's first delta is small instead of a 2^32 wrap that would
+  move the ms clock a day ahead.
+---
+diff --git a/linux/e5-cell/sim/e5rt-sim.c b/linux/e5-cell/sim/e5rt-sim.c
+index 7e20642..2da50e9 100644
+--- a/linux/e5-cell/sim/e5rt-sim.c
++++ b/linux/e5-cell/sim/e5rt-sim.c
+@@ -945,7 +945,13 @@ static void patches(void)
+ {
+ 	static const uint32_t bx_lr[] = {
+ 		FW(0xc63d83cc, E72_CRIT_EXIT), FW(0xc63d83da, E72_CRIT_ENTER),		/* critical section enter/exit: INTC writes */
++#ifndef E72_FW091004
+ 		FW(0xc63b9d16, E72_C6033340_HELPER),			/* c6033340 timer helper */
++#endif
++		/* e72-linux: not on the E72. As bx lr it froze the firmware's 32 kHz sum at the Symbian value, so
++		   the ms clock c63c19c8 stood still: the GPRS MAC timer list of task 6 re-armed T3192 (OS id 0x47)
++		   every 540 ms for ever and the phone never went back to packet idle after a downlink TBF.
++		   sim_runtime.c counter() goes on from the Symbian count (E72_CLK32_LAST) */
+ 		FW(0xc6658dcc, E72_DSP_INVALIDATE),			/* veneer */
+ 		FW(0xc63ec10c, E72_HOST_SVC_58), FW(0xc63ec13e, E72_HOST_SVC_5C), FW(0xc63ec17c, E72_HOST_SVC_60), FW(0xc63ec1ba, E72_HOST_SVC_64), FW(0xc63ec1f8, E72_HOST_SVC_68),
+ 	};
+diff --git a/linux/e5-cell/sim/os_timer_runtime.c b/linux/e5-cell/sim/os_timer_runtime.c
+index 0530947..85ab3b6 100644
+--- a/linux/e5-cell/sim/os_timer_runtime.c
++++ b/linux/e5-cell/sim/os_timer_runtime.c
+@@ -42,7 +42,7 @@
+ #define DSP_WATCHDOG_TASK 34u
+ #define TEST_ID 29u
+ #define ENERGY_ID 183u
+-#define BX_LR_CALLBACK FW(0xc63b9d17u, (E72_C6033340_HELPER|1u))	/* the c6033340 helper, patched to bx lr */
++#define BX_LR_CALLBACK FW(0xc63b9d17u, (E72_C6033340_HELPER|1u))	/* the c6033340 helper (bx lr on the E5; live on the E72, only armed and removed here, never fired) */
+ 
+ struct os_timer{uint64_t deadline,serial;uint32_t callback,arg;int active;};
+ static struct os_timer timers[POOL];
+diff --git a/linux/e5-cell/sim/sim_runtime.c b/linux/e5-cell/sim/sim_runtime.c
+index 7bc3684..e13fb5c 100644
+--- a/linux/e5-cell/sim/sim_runtime.c
++++ b/linux/e5-cell/sim/sim_runtime.c
+@@ -55,10 +55,26 @@ static uint64_t now_us(unsigned int site){
+ }
+ 
+ static uint64_t clock_epoch;
++#ifdef E72_FW091004
++/* e72-linux: the state of the c6033340 helper E72_C6033340_HELPER (literal c63bf694): +0 the last
++   32 kHz count it read from c6033350, +0x10/+0x14 the 64-bit sum that c63bf5ee turns into 5 ms ticks
++   (the ms clock c63c19c8, 143 callers, e.g. the GPRS MAC timer list of task 6) */
++#define E72_CLK32_LAST	0xc6832d88u
++#endif
+ static uint32_t clock_base;
+ 
+ static void counter(uint64_t time){
+-	if(!clock_epoch){clock_epoch=time;clock_base=0;	/* E5: upstream reads its saved 32 kHz count at E6 c6826f78; no E5 twin found */}
++	if(!clock_epoch){
++		clock_epoch=time;
++#ifdef E72_FW091004
++		/* e72-linux: the E72 twin of upstream's E6 c6826f78: the last 32 kHz count the firmware's helper
++		   (c63bf592, live on the E72) saw under Symbian. Going on from it keeps the helper's delta small;
++		   from 0 it would take the step as a 2^32 wrap and move the ms clock a day ahead */
++		clock_base=*(volatile uint32_t *)E72_CLK32_LAST;
++#else
++		clock_base=0;	/* E5: upstream reads its saved 32 kHz count at E6 c6826f78; no E5 twin found */
++#endif
++	}
+ 	uint64_t elapsed=time-clock_epoch;
+ 	*(volatile uint32_t *)0xc603334c=(uint32_t)(elapsed*384/10);
+ 	*(volatile uint32_t *)0xc6033350=clock_base+(uint32_t)(elapsed*32768/1000000);

@@ -1,0 +1,55 @@
+**English** | [Українська](sdcard.uk.md)
+
+# Linux on the SD card (rootfs on ext4)
+
+One card with two partitions:
+
+| Partition | FS | Label | What | Seen by |
+|---|---|---|---|---|
+| p1 (first!) | FAT32 | `E72CARD` | `Image`, `e72.dtb`, `*.sis` + regular Symbian files | Symbian (`E:`), Linux (`/card`) |
+| p2 | ext4 | `e72root` | Alpine armhf rootfs + `/swapfile` (1 GiB) | Linux only (`/`) |
+
+- **p1 must be FAT32 and the first partition, MBR partition table.** If Symbian cannot mount the card, it cuts its power,
+  and Linux will not see it. The LinuxE72 loader reads `E:\Image` and `E:\e72.dtb` from p1 specifically.
+- The kernel boots with the parameter `e6.root=/dev/mmcblk0p2` (dts in e72-kernel, `arch/arm/boot/dts/nokia/e72.dts`).
+  `init.sh` mounts p2 and does `switch_root`. **No p2, or no `/init` on it → the initramfs stays**:
+  an old card without p2 keeps working as before.
+- Swap: zram first (fast), then `/swapfile` on the card (`init.sh`).
+
+## Building
+
+```sh
+./build.sh            # kernel, dtb, .sis
+./build.sh rootfs-sd  # → ../var/out/rootfs/e72-rootfs.tar.gz
+```
+
+Packages: `rootfs/packages.txt` (Alpine v3.24 armhf). On top: `/init`, `init.sh`, BusyBox and the E72 scripts from the initramfs
+(but not its trimmed-down Alpine libraries), as well as `wifi`, `font`, `ssh-server`, `tailnet` and `rootfs/overlay/`.
+`/etc/passwd` comes from Alpine, the root line from E72.
+
+## Writing the card (on the host, needs sudo, **erases the card**)
+
+```sh
+lsblk -o NAME,SIZE,MODEL,TRAN,RM        # find the card: RM=1, the right size
+rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 GiB + p2 ext4 the rest
+rootfs/mksd.sh /dev/sdX 8GiB            # a different FAT size
+SWAP_SIZE=0 rootfs/mksd.sh /dev/sdX     # without swapfile
+```
+
+Safeguards in the script: only a whole removable disk, not a partition, not the disk holding the system root. Before erasing you must type the device
+name. Card partitions mounted on the host are unmounted by the script itself.
+
+## First boot from the card
+
+> ⚠️ **RomPatcher+ and LinuxE72 must be installed in phone memory (C:), not on the card.** Apps
+> installed on E: disappear from the menu when the card is changed. If RomPatcher+ was on the old card, its patches
+> (Install Server RP+, Open4All RP+) stop being applied at startup, and installing `linuxe72.sis` fails
+> with "Update failed". Fix: install RomPatcher+ on C:, enable both patches with "Add to Auto",
+> remove the old LinuxE72 entry in the application manager and install `linuxe72.sis` again on C:.
+
+1. Put the card in the phone; Symbian sees it as `E:`.
+2. Install `E:\linuxe72.sis` (if LinuxE72 is already installed with the same certificate, you can skip reinstalling).
+3. Start LinuxE72. `dmesg` should show `switching to the rootfs on /dev/mmcblk0p2`, and `mount` shows `/` on mmcblk0p2.
+4. Network: `wifi scan` → `wifi '<SSID>' '<password>'`, then `apk update && apk add <package>`.
+
+The root password on the rootfs is not set (Alpine: locked). To log in over ssh: `passwd`, then `ssh-server on`.

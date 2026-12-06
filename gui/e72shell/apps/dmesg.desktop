@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Kernel log
+Exec=dmesg | less +G
+Icon=list
+Terminal=true

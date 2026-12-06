@@ -1,0 +1,31 @@
+# Safety net: this repository holds ONLY our own sources. Everything below lives
+# outside the repo (../var, ../private) — if it shows up here, something is wrong.
+
+# build cache / output
+/var/
+/out/
+/dl/
+/work/
+*.o
+__pycache__/
+
+# build products and vendor binaries (Nokia / TI / upstream without licence)
+Image
+*.dtb
+*.sis
+*.sisx
+*.fpsx
+*.img
+*.tar
+*.tar.*
+*.xz
+gui/lvgl-bench/lvgl-bench-*
+
+# private: dumps, firmware, keys
+*.bin
+*.pem
+*.key
+private/
+fw/
+keys/
+dumps/

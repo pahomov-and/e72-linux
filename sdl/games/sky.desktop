@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Beneath a Steel Sky
+Exec=e72-sdl scummvm sky
+Icon=play
+Categories=Game;
+X-E72-Trackpad=pointer

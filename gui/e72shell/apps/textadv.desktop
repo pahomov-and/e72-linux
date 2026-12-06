@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Text adventures
+Exec=e72-if
+Icon=file
+Terminal=true
+Categories=Game;
+X-E72-Font=6x10
+X-E72-Trackpad=arrows

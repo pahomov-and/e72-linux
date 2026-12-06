@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Klondike
+Exec=klondike
+Icon=list
+Terminal=true
+Categories=Game;
+X-E72-Font=4x6
+X-E72-Trackpad=arrows

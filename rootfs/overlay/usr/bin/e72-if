@@ -1,0 +1,24 @@
+#!/bin/sh
+# e72-if: pick a text adventure (Z-machine story file) and play it with frotz.
+# Story files: /usr/share/games/if (Zork I-III, MIT, ship with the image),
+# ~/games/if and /card/games/if (put your own .z3/.z5/.z8/.zblorb there).
+n=0
+for d in /usr/share/games/if "$HOME/games/if" /card/games/if; do
+	for f in "$d"/*.z[1-8] "$d"/*.zblorb "$d"/*.zlb; do
+		[ -f "$f" ] || continue
+		n=$((n + 1)); eval "g$n=\"\$f\""
+		printf '%2d  %s\n' "$n" "$(basename "$f")"
+	done
+done
+[ "$n" -gt 0 ] || { echo "no story files: copy .z5/.z8 games to ~/games/if or E:\\games\\if"; read -r _; exit 1; }
+printf '\ngame number (Enter = 1, q = quit): '
+read -r k
+case "$k" in q*) exit 0 ;; "") k=1 ;; esac
+eval "f=\$g$k"
+[ -n "$f" ] || exit 1
+# frotz refuses to run as root: play as the "games" user, saves in /var/games/if
+if [ "$(id -u)" = 0 ]; then
+	mkdir -p /var/games/if && chown games:games /var/games/if
+	exec su -s /bin/sh games -c 'cd /var/games/if && exec frotz "$0"' "$f"
+fi
+cd "$HOME" && exec frotz "$f"

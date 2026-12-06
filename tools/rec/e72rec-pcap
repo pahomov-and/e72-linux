@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""e72rec-pcap: an e72rt flight recording (or an e72rt log) as pcapng for Wireshark/tshark.
+
+usage: e72rec-pcap <recording dir | rec.e72rr | e72rt log> [-o OUT.pcapng | -o -]
+                   [--if gsmtap,isi,dsp] [--from WHEN] [--to WHEN] [--dsp-all] [--no-comments] [-q]
+
+Interfaces (always all three in the file; --if selects which get packets):
+  0 gsmtap  Ethernet/IPv4/UDP to port 4729, GSMTAP v2: radio blocks both directions. Downlink
+            f0/80 (BCCH, CCCH as PCH/AGCH, SDCCH, SACCH, PACCH/PDTCH CS-1, PTCCH), fd/80 EGPRS
+            MCS-1..9 re-packed per 3GPP 44.060; uplink f0/1b (SDCCH, SACCH, PACCH, the access-burst
+            Packet Control Ack), fd/01 (EGPRS MCS-1..9 re-packed, the CS-1 dummy block); RACH from
+            the DSP's f0/84 and f0/94 reports. TN, uplink FN and ARFCN: see e72dsp.py.
+  1 isi     LINKTYPE_LINUX_SLL, protocol 0x00f5: ISI frames between the firmware and Linux
+            (incoming = to Linux, outgoing = from Linux), as they appear on phonet0.
+  2 dsp     LINKTYPE_USER0 (147): every other DSP message (--dsp-all: also the radio ones), for the
+            Lua dissector e72-dsp.lua next to this tool:
+              tshark -X lua_script:e72-dsp.lua -r OUT.pcapng
+            Packet: u8 version 1, u8 direction (0 DSP->firmware, 1 firmware->DSP), u8 descriptor
+            type, u8 flags (1 payload cut in the log, 2 Kc zeroed), 16 bytes descriptor (as in
+            memory), u32 record index, u32 iteration (big-endian, 0xffffffff: none), then the payload
+            as recorded (DSP->firmware long form: the 4-byte buffer tag first).
+Kc (f0/14 to the DSP, bytes 12..19) is zeroed in every output. The output holds the recording's
+radio and ISI traffic: it is as private as the recording.
+
+Time stamps: recordings: CLOCK_REALTIME at start + (virtual time - CLOCK_MONOTONIC at start); logs:
+the printed monotonic ms as seconds since 1970. --from/--to take the common time base (the phone's
+CLOCK_MONOTONIC seconds, e.g. 1234.567, as e72rec-info --timeline and the replay print them) or
+"#<record>" (recordings). Each packet's comment names its record (#index and iteration, for
+e72-replay --break/--dump) or log line, and notes how FN/TN were found.
+
+Damaged input: a log line with an impossible length (an MDI payload over 65545 bytes, an ISI frame
+over 65541) or time is skipped and counted on stderr; a record whose length field is larger than a
+packet can carry exports with its length clamped (the Phonet length to 0xffff, the pcapng
+original length to 2^32-1).
+"""
+import argparse
+import heapq
+import os
+import struct
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import e72rr      # noqa: E402
+import e72dsp     # noqa: E402
+
+LINKTYPE_ETHERNET, LINKTYPE_LINUX_SLL, LINKTYPE_USER0 = 1, 113, 147
+IF_GSMTAP, IF_ISI, IF_DSP = 0, 1, 2
+INBOUND, OUTBOUND = 1, 2
+REORDER = 2000000               # us of virtual time packets are held back for ordering (> the uplink hold)
+
+
+def _opt(code, value):
+    value = bytes(value)
+    return struct.pack('<HH', code, len(value)) + value + bytes(-len(value) % 4)
+
+
+class Pcapng:
+    def __init__(self, f, appl):
+        self.f = f
+        body = struct.pack('<IHHq', 0x1A2B3C4D, 1, 0, -1) + _opt(4, appl.encode()) + _opt(0, b'')
+        self._block(0x0A0D0D0A, body)
+        self.count = [0, 0, 0]
+
+    def _block(self, btype, body):
+        n = 12 + len(body)
+        self.f.write(struct.pack('<II', btype, n) + body + struct.pack('<I', n))
+
+    def interface(self, linktype, name, desc):
+        opts = _opt(2, name.encode()) + _opt(3, desc.encode()) + _opt(9, b'\x06') + _opt(0, b'')
+        self._block(1, struct.pack('<HHI', linktype, 0, 0) + opts)
+
+    def packet(self, ifid, ts_us, data, orig=None, comment=None, direction=None):
+        opts = b''
+        if comment:
+            opts += _opt(1, comment.encode())
+        if direction:
+            opts += _opt(2, struct.pack('<I', direction))
+        if opts:
+            opts += _opt(0, b'')
+        ts_us = min(max(ts_us, 0), (1 << 64) - 1)
+        # the original length is a u32: a length field of a damaged record or log line can be larger
+        orig = min(max(orig or 0, len(data)), 0xffffffff)
+        body = struct.pack('<IIIII', ifid, ts_us >> 32, ts_us & 0xffffffff, len(data), orig)
+        self._block(6, body + data + bytes(-len(data) % 4) + opts)
+        self.count[ifid] += 1
+
+
+def _csum(h):
+    s = sum(struct.unpack('>%dH' % (len(h) // 2), h))
+    while s >> 16:
+        s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+
+
+def gsmtap_frame(g):
+    """Ethernet/IPv4/UDP (127.0.0.1:4729 -> 127.0.0.1:4729) carrying the GSMTAP header and block"""
+    gt = g.header() + bytes(g.payload)
+    udp = struct.pack('>HHHH', 4729, 4729, 8 + len(gt), 0) + gt
+    ip = bytearray(struct.pack('>BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), 0, 0x4000, 64, 17, 0, b'\x7f\0\0\x01', b'\x7f\0\0\x01'))
+    ip[10:12] = struct.pack('>H', _csum(bytes(ip)))
+    return bytes(12) + b'\x08\x00' + bytes(ip) + udp
+
+
+def dsp_frame(m, rec):
+    """the USER0 packet of a DSP message (see the module doc); (data, original length)"""
+    flags = (1 if m.truncated else 0) | (2 if m.redacted else 0)
+    idx = rec.index if rec.index is not None else 0xffffffff
+    it = rec.iter if rec.iter is not None else 0xffffffff
+    hdr = struct.pack('>BBBB', 1, m.dir, m.type, flags) + e72dsp.desc_bytes(m.d) + struct.pack('>II', idx & 0xffffffff, it & 0xffffffff)
+    raw = m.raw if m.form == 'long' else b''
+    full = m.full if (m.full is not None and m.form in ('long', 'nopayload')) else len(raw)
+    return hdr + raw, len(hdr) + max(full, len(raw))
+
+
+class Exporter:
+    def __init__(self, out, ifs, start, stop, comments, dsp_all, header):
+        self.w = Pcapng(out, 'e72rec-pcap (e72-linux)')
+        self.w.interface(LINKTYPE_ETHERNET, 'gsmtap', 'E72 radio blocks as GSMTAP v2 (UDP 4729)')
+        self.w.interface(LINKTYPE_LINUX_SLL, 'isi', 'E72 ISI frames firmware <-> Linux (phonet0 view)')
+        self.w.interface(LINKTYPE_USER0, 'dsp', 'E72 DSP <-> firmware MDI messages (e72-dsp.lua)')
+        self.ifs = ifs
+        self.start, self.stop = start, stop
+        self.comments = comments
+        self.dsp_all = dsp_all
+        self.header = header
+        self.mapper = e72dsp.RadioMapper()
+        self.heap = []
+        self.seq = 0
+        self.kc = 0
+        self.cut = 0
+
+    def ts(self, vt):
+        h = self.header
+        if h is None:
+            return vt
+        return h.real_ns // 1000 + vt - h.mono_ns // 1000
+
+    def inside(self, vt, rec):
+        for lim, cmp in ((self.start, 1), (self.stop, -1)):
+            if lim is None:
+                continue
+            kind, v = lim
+            x = vt if kind == 't' else rec.index if rec is not None and rec.index is not None else None
+            if x is None:
+                continue
+            if (x - v) * cmp < 0:
+                return False
+        return True
+
+    def where(self, rec):
+        if rec is None:
+            return ''
+        if rec.index is not None:
+            return '#%d it %d' % (rec.index, rec.iter)
+        return 'log line %d' % rec.line
+
+    def emit(self, ifid, vt, data, orig, rec, notes=(), direction=None):
+        if ifid not in self.ifs or not self.inside(vt, rec):
+            return
+        comment = None
+        if self.comments:
+            comment = '; '.join([x for x in [self.where(rec)] + list(notes) if x])
+        self.seq += 1
+        heapq.heappush(self.heap, (vt, self.seq, ifid, data, orig, comment, direction))
+
+    def drain(self, upto):
+        while self.heap and (upto is None or self.heap[0][0] <= upto):
+            vt, _, ifid, data, orig, comment, direction = heapq.heappop(self.heap)
+            self.w.packet(ifid, self.ts(vt), data, orig, comment, direction)
+
+    def gsmtap(self, g):
+        notes = [e72dsp.G_NAMES.get(g.sub, '')] + g.notes
+        self.emit(IF_GSMTAP, g.t, gsmtap_frame(g), None, g.src, notes, OUTBOUND if g.uplink else INBOUND)
+
+    def record(self, r):
+        k = r.kind
+        vt = r.vt
+        if k in (e72rr.MDI_READ, e72rr.MDI_WRITE):
+            if k == e72rr.MDI_READ and r.ret != 16:
+                return
+            f = r.f
+            d = f[2:6] if k == e72rr.MDI_READ else f[0:4]
+            m = e72dsp.parse(e72dsp.DL if k == e72rr.MDI_READ else e72dsp.UL, d, r.payload, r.full)
+            if m.redacted:
+                self.kc += 1
+            if m.truncated:
+                self.cut += 1
+            radio, pkts = self.mapper.feed(m, vt, r)
+            for g in pkts:
+                self.gsmtap(g)
+            if not radio or self.dsp_all:
+                data, orig = dsp_frame(m, r)
+                notes = [e72dsp.describe(m)] if self.comments else ()
+                self.emit(IF_DSP, vt, data, orig, r, notes, INBOUND if m.dir == e72dsp.DL else OUTBOUND)
+        elif k in (e72rr.ISI_READ, e72rr.ISI_WRITE):
+            if r.n == 0:
+                return
+            direction = e72dsp.UL if k == e72rr.ISI_READ else e72dsp.DL
+            size = r.ret if k == e72rr.ISI_READ else r.f[0]      # the frame's size (a log shows 48 bytes of it)
+            x = e72dsp.isi_sll(direction, r.payload, max(size, r.n))
+            if x:
+                self.emit(IF_ISI, vt, x[0], x[1], r, (), OUTBOUND if direction == e72dsp.UL else INBOUND)
+        else:
+            return
+        for g in self.mapper.flush(vt):
+            self.gsmtap(g)
+        self.drain(vt - REORDER)
+
+    def finish(self):
+        for g in self.mapper.end():
+            self.gsmtap(g)
+        self.drain(None)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split('\n\n', 1)[1])
+    ap.add_argument('input', help='recording dir (rec/NNN), .e72rr file, or e72rt log')
+    ap.add_argument('-o', '--output', help='pcapng file, - for stdout (default: <input>.pcapng next to the recording/log)')
+    ap.add_argument('--if', dest='ifs', default='gsmtap,isi,dsp', help='interfaces that get packets (default all)')
+    ap.add_argument('--from', dest='start', help='first time (seconds, common base) or #record')
+    ap.add_argument('--to', dest='stop', help='last time (seconds) or #record')
+    ap.add_argument('--dsp-all', action='store_true', help='radio messages also on the dsp interface (raw DSP bytes)')
+    ap.add_argument('--no-comments', action='store_true', help='no packet comments')
+    ap.add_argument('-q', '--quiet', action='store_true', help='no summary on stderr')
+    a = ap.parse_args()
+    names = {'gsmtap': IF_GSMTAP, 'isi': IF_ISI, 'dsp': IF_DSP}
+    try:
+        ifs = {names[x.strip()] for x in a.ifs.split(',') if x.strip()}
+        start = e72rr.parse_when(a.start) if a.start else None
+        stop = e72rr.parse_when(a.stop) if a.stop else None
+    except (KeyError, ValueError) as e:
+        ap.error(str(e) if isinstance(e, ValueError) else '--if takes gsmtap, isi, dsp')
+    if e72rr.is_recording(a.input):
+        try:
+            src = e72rr.Reader(a.input)
+        except e72rr.FormatError as e:
+            print('e72rec-pcap: %s' % e, file=sys.stderr)
+            return 2
+        header = src.header
+        what = 'recording'
+    elif os.path.isfile(a.input):
+        src = e72rr.LogReader(a.input)
+        header = None
+        what = 'log'
+    else:
+        print('e72rec-pcap: %s: neither a recording nor a log file' % a.input, file=sys.stderr)
+        return 2
+    out_path = a.output or (e72rr.recording_file(a.input) if what == 'recording' else a.input) + '.pcapng'
+    if out_path == '-':
+        out = sys.stdout.buffer
+    else:
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)     # private, as the recording
+        out = os.fdopen(fd, 'wb')
+    x = Exporter(out, ifs, start, stop, not a.no_comments, a.dsp_all, header)
+    stop_vt = stop[1] + REORDER if stop and stop[0] == 't' else None
+    stop_idx = stop[1] if stop and stop[0] == '#' else None
+    for r in src.records():
+        if (stop_vt is not None and r.vt > stop_vt) or (stop_idx is not None and r.index is not None and r.index > stop_idx + 100000):
+            break
+        x.record(r)
+    x.finish()
+    out.flush()
+    if out is not sys.stdout.buffer:
+        out.close()
+    if not a.quiet:
+        w = x.w
+        print('e72rec-pcap: %s %s -> %s: %d GSMTAP, %d ISI, %d DSP packets; Kc zeroed in %d message(s)%s' % (
+            what, a.input, out_path, w.count[0], w.count[1], w.count[2], x.kc,
+            ', %d payload(s) cut in the log' % x.cut if x.cut else ''), file=sys.stderr)
+        st = x.mapper.stats
+        if st:
+            print('  ' + ', '.join('%s %d' % kv for kv in sorted(st.items())), file=sys.stderr)
+        if what == 'log' and src.garbage:
+            print('  %d line(s) with an impossible length or time skipped (line %s)' % (
+                src.garbage, ', '.join(map(str, src.garbage_lines)) + (', ...' if src.garbage > len(src.garbage_lines) else '')),
+                file=sys.stderr)
+        if what == 'recording':
+            if src.error:
+                print('  corrupt record #%d at file offset %#x (%s): the export stops there' % src.error, file=sys.stderr)
+            elif src.complete and src.truncated is not None:
+                print('  the file ends inside a record at offset %#x' % src.truncated, file=sys.stderr)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(1)

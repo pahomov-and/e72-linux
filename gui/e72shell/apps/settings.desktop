@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Icon=settings
+X-E72-Builtin=settings
+Exec=true

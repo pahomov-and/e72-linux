@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi
+Icon=wifi
+X-E72-Builtin=wifi
+Exec=wifi

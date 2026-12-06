@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Exec=mc
+Icon=files
+Terminal=true
+X-E72-Cwd=/root
+X-E72-Trackpad=arrows

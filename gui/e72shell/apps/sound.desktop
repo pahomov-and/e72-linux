@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Sound test
+Comment=A tone from the modem DSP (3G boot)
+Icon=audio
+X-E72-Builtin=sound
+Exec=true

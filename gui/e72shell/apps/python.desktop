@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Python
+Exec=python3
+Icon=code
+Terminal=true

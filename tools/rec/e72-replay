@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""e72-replay: replay an e72rt flight recording on the PC (qemu-arm, the same binary as on the phone).
+
+usage: e72-replay <recdir> [--rt FILE] [--imei FILE] [--gdb PORT] [--watch A:L,...] [--dump [DIR:]WHEN,...]
+                  [--break WHEN,...] [--continue] [--exec-trace FILE] [--quiet] [--env NAME=VALUE]
+                  [--log FILE] [--qemu-arg ARG]...
+       e72-replay --fake SECONDS OUTDIR [--images DIR] [--rt FILE] [--imei FILE]
+
+It runs   qemu-arm -cpu arm1176 [-g PORT] <e72rt> <recdir> --replay <recdir>/rec.e72rr
+in a clean environment (only PATH and the E5RT_* variables below), with <recdir> as the image dir
+(the 5 images the boot script copied there; the runtime checks their sizes and CRCs) and as cwd.
+
+The binary: the one whose md5 the recording's meta.txt names ("e72rt md5: ..."), from
+$E72_VAR/out/cell-debug/<md5>/e72rt (every build of e72rt is kept there; E72_VAR defaults to ../var
+next to the repository). Another md5 is refused; --rt FILE uses FILE anyway, with a warning (the
+runtime itself refuses a binary whose .text differs). Without meta.txt, the build whose .text CRC is
+the header's is searched there.
+IMEI: when the recording ran with E5RT_IMEI_FILE (the phone always does), the replay needs the same
+IMEI file again (it is not in the recording): --imei FILE, default $E72_PRIVATE/cell/imei
+(E72_PRIVATE defaults to ../private). It must hold the 15 digits (Luhn) and nothing else; it is
+checked, never printed.
+
+Options:
+  --gdb PORT       qemu waits for gdb on PORT; E5RT_REPLAY_WATCHDOG=0 (a breakpoint pause must not
+                   end the replay); writes <recdir>/e72-replay.gdb (target remote, symbol-file the
+                   unstripped twin (as gdb's file: exec and symbols), set arm fallback-mode thumb, handle
+                   SIGALRM nostop noprint nopass, break e72rr_break) and prints the gdb command line
+  --watch A:L,...  E5RT_WATCH: memory ranges (hex address of 1..8 digits, 0x optional; length 1..4096,
+                   1..5 decimal digits or 0x-hex; at most 16) printed when they change
+  --dump [DIR:]WHEN,...  E5RT_REPLAY_DUMP: memory dumps at those times into DIR (default
+                   <recdir>/dumps: private, files mode 0600; the absolute DIR below 400 bytes)
+  --break WHEN,... E5RT_REPLAY_BREAK: calls e72rr_break() at those times (gdb: break e72rr_break)
+                   WHEN = seconds in the phone's CLOCK_MONOTONIC base (1234.567, as e72rec-info
+                   --timeline prints; at most 12 integer digits and 6 decimals) or #<record>; at
+                   most 64 per option. The replay's virtual time is 0 until the first CLK record, so
+                   a time before it fires there (a note says so). These checks are the runtime's
+                   (e72rr.c rp_watches / rp_whens). Observers work in a replay only, never change what
+                   the firmware sees, and appear on the replay's "observers differing" line.
+  --continue       E5RT_REPLAY_CONTINUE=1: report every divergence and go on
+  --exec-trace FILE  qemu -d exec,nochain, filtered on the fly to the firmware-range PCs (firmware
+                   code c6300000..c66bb000, SIM window c60f0000, the fixed probe/veneer/msg-trace
+                   pages): one PC per line, comparable between runs and with a recording made under
+                   -d exec (the raw log, about 150 MB per second of replay: --qemu-arg -d --qemu-arg
+                   exec,nochain --qemu-arg -D --qemu-arg FILE)
+  --quiet          E5RT_QUIET=1 (the runtime's per-message lines off)
+  --env NAME=VALUE another E5RT_* variable for the replay (an observer such as E5RT_PROBES=...)
+  --log FILE       the runtime's output into FILE (the terminal gets the e72rr lines and the verdict)
+  --qemu-arg ARG   one more qemu-arm argument (repeatable)
+  --dry-run        print the command and its environment (the IMEI file only by its path), run nothing
+  --fake SECONDS OUTDIR  make an offline fake-device recording dir (E5RT_REC_FAKEDEV=1) for tests
+                   and demos: images from --images DIR (default $E72_PRIVATE/isasw/img), the binary
+                   from --rt (default $E72_VAR/out/cell/e72rt), --imei optional; OUTDIR gets
+                   rec.e72rr, the 5 images, meta.txt (with the md5) and e72rt.log
+Exit status: the replay's: 0 the same run as recorded, 2 refused, 3 divergence (one verdict line).
+A recording directory is private (SIM, network traffic, Kc): keep it under private/.
+"""
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import e72rr      # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(HERE))
+E72_VAR = os.path.realpath(os.environ.get('E72_VAR') or os.path.join(REPO, '..', 'var'))
+E72_PRIVATE = os.path.realpath(os.environ.get('E72_PRIVATE') or os.path.join(REPO, '..', 'private'))
+SRC = os.path.join(E72_VAR, 'work', 'rapuyama-linux', 'linux', 'e5-cell')
+IMAGES = ('10480000.bin', '17d50000.bin', '17fe0000.bin', '17b60000.bin', '100db000.bin')
+FW_RANGES = ((0xc6300000, 0xc66bb000), (0xc60f0000, 0xc60f1000), (0xc66c0000, 0xc66d0000), (0xc66e0000, 0xc66e1000),
+             (0xc66f0000, 0xc66f1000))
+
+
+def say(msg):
+    sys.stdout.flush()
+    print('e72-replay: ' + msg, file=sys.stderr, flush=True)
+
+
+def refuse(msg):
+    say(msg)
+    say('verdict: refused (exit 2)')
+    sys.exit(2)
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def text_crc(path, size):
+    """CRC-32 of the first size bytes of the file = of __executable_start..etext (the first PT_LOAD
+    maps file offset 0 at __executable_start), as the runtime computes it for the header"""
+    with open(path, 'rb') as f:
+        data = f.read(size)
+    return e72rr.crc32(data) if len(data) == size else None
+
+
+def imei_check(path):
+    """the runtime's rule (identity_runtime.c): 15 digits, optionally a newline, Luhn; the value is
+    never printed"""
+    how = ('create it with your phone\'s IMEI (dial *#06#), 15 digits and nothing else:\n'
+           '  mkdir -p %s && (umask 077; printf \'%%s\\n\' <15 digits> > %s)' % (os.path.dirname(path), path))
+    if not os.path.exists(path):
+        refuse('the recording ran with E5RT_IMEI_FILE: the replay needs the same IMEI file (it is not in the '
+               'recording), %s is missing;\n%s\nor give --imei FILE' % (path, how))
+    try:
+        with open(path, 'rb') as f:
+            t = f.read(17)
+    except OSError as e:
+        refuse('IMEI file %s: %s' % (path, e.strerror))
+    if not (len(t) == 15 or (len(t) == 16 and t[15:] == b'\n')) or not all(0x30 <= c <= 0x39 for c in t[:15]):
+        refuse('IMEI file %s: not 15 digits (and at most a newline) - content not shown;\n%s' % (path, how))
+    s = 0
+    for i in range(15):
+        d = t[i] - 0x30
+        if i & 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        s += d
+    if not s or s % 10:
+        refuse('IMEI file %s: 15 digits that fail the Luhn check - content not shown; check the number (*#06#)' % path)
+    if os.stat(path).st_mode & 0o077:
+        say('note: %s is readable by others (chmod 600 it)' % path)
+
+
+# the runtime's limits for the observers (e72rr.c rp_watches / rp_whens / rp_obs_init)
+WATCHES = 16
+WATCH_MAX = 4096
+WATCH_ITEM = 48         # an "<addr>:<len>" item is shorter
+WHENS = 64
+DUMP_DIR = 400          # the dump dir is shorter
+
+
+def check_watch(text):
+    """E5RT_WATCH as the runtime takes it: <hex address, 1..8 digits, 0x optional>:<length 1..4096,
+    1..5 decimal digits or 0x + 1..8 hex digits>, comma separated, at most 16"""
+    ranges = [x.strip() for x in text.split(',')]
+    if '' in ranges:
+        raise ValueError('--watch: an empty item (the runtime refuses it)')
+    if not 1 <= len(ranges) <= WATCHES:
+        raise ValueError('--watch: 1..%d ranges' % WATCHES)
+    for x in ranges:
+        m = re.fullmatch(r'(?:0[xX])?([0-9a-fA-F]{1,8}):(?:0[xX]([0-9a-fA-F]{1,8})|(\d{1,5}))', x)
+        if not m or len(x) >= WATCH_ITEM:
+            raise ValueError('--watch %s: <hex address>:<length> (length decimal or 0x-hex)' % x)
+        n = int(m.group(2), 16) if m.group(2) else int(m.group(3), 10)
+        if not 1 <= n <= WATCH_MAX:
+            raise ValueError('--watch %s: length 1..%d' % (x, WATCH_MAX))
+        if int(m.group(1), 16) + n > 1 << 32:
+            raise ValueError('--watch %s: past the 32-bit address space' % x)
+    return ','.join(ranges)
+
+
+def check_whens(text):
+    whens = [x.strip() for x in text.split(',') if x.strip()]
+    if not whens:
+        raise ValueError('at least one time or #record')
+    if len(whens) > WHENS:
+        raise ValueError('at most %d times or #records' % WHENS)
+    for w in whens:
+        e72rr.parse_when(w)
+    return ','.join(whens)
+
+
+def early_times(rec, lists):
+    """a note for a --break/--dump time before the first CLK record: the replay's virtual time is 0
+    until then (the inspector shows the recording's start time there), so it fires at that CLK"""
+    times = [w[1] for text in lists for w in map(e72rr.parse_when, text.split(',')) if w[0] == 't']
+    if not times:
+        return
+    first = None
+    for i, r in enumerate(rec.records()):
+        if r.kind == e72rr.CLK:
+            first = r.vt
+            break
+        if i > 100000:
+            break
+    for t in times:
+        if first is not None and t < first:
+            say('note: %s is before the first CLK record (%s): it fires there; a record index (#n) is exact'
+                % (e72rr.fmt_time(t), e72rr.fmt_time(first)))
+
+
+def find_binary(a, rec, meta):
+    """(the e72rt to run, its unstripped twin or None)"""
+    want = e72rr.meta_md5(meta)
+    if a.rt:
+        rt = os.path.realpath(a.rt)
+        if not os.path.isfile(rt):
+            refuse('--rt %s: no such file' % a.rt)
+        have = md5(rt)
+        if want and have != want:
+            say('warning: --rt %s has md5 %s, the recording was made by %s (the runtime refuses another .text; '
+                'a rebuild that changes only .rodata/.data would pass that check and replay wrongly)' % (a.rt, have, want))
+        twin = rt + '.unstripped'
+        alt = os.path.join(E72_VAR, 'out', 'cell-debug', have, 'e72rt.unstripped')
+        return rt, twin if os.path.isfile(twin) else alt if os.path.isfile(alt) else None
+    store = os.path.join(E72_VAR, 'out', 'cell-debug')
+    if want:
+        rt = os.path.join(store, want, 'e72rt')
+        if not os.path.isfile(rt):
+            refuse('the recording was made by e72rt md5 %s, not in %s/%s/: build that version (scripts/build-all.sh keeps '
+                   'every build there) or give --rt FILE' % (want, store, want))
+        have = md5(rt)
+        if have != want:
+            refuse('%s has md5 %s, not %s: the build store is damaged' % (rt, have, want))
+    else:
+        h = rec.header
+        found = []
+        for d in sorted(os.listdir(store)) if os.path.isdir(store) else []:
+            p = os.path.join(store, d, 'e72rt')
+            if os.path.isfile(p) and text_crc(p, h.text_size) == h.text_crc:
+                found.append(p)
+        if not found:
+            refuse('no meta.txt with "e72rt md5:" next to the recording, and no build in %s whose .text CRC is the '
+                   'header\'s (%08x): give --rt FILE' % (store, h.text_crc))
+        rt = found[-1]
+        say('no meta.txt: %s has the recorded .text CRC %08x' % (rt, h.text_crc))
+    twin = os.path.join(os.path.dirname(rt), 'e72rt.unstripped')
+    return rt, twin if os.path.isfile(twin) else None
+
+
+def has_symbol(elf, name):
+    """the symbol table of an ARM ELF names it"""
+    try:
+        with open(elf, 'rb') as f:
+            b = f.read()
+        shoff, = struct.unpack_from('<I', b, 32)
+        shentsize, shnum = struct.unpack_from('<HH', b, 46)
+        secs = [struct.unpack_from('<10I', b, shoff + i * shentsize) for i in range(shnum)]
+        for s in secs:
+            if s[1] == 2:          # SHT_SYMTAB
+                strtab = secs[s[6]]
+                for o in range(s[4], s[4] + s[5], 16):
+                    nm = struct.unpack_from('<I', b, o)[0]
+                    end = b.index(b'\0', strtab[4] + nm)
+                    if b[strtab[4] + nm:end] == name.encode():
+                        return True
+    except (OSError, ValueError, struct.error, IndexError):
+        pass
+    return False
+
+
+def gdb_file(path, port, twin):
+    lines = ['# e72-replay: gdb -q -x %s' % path, 'set pagination off', 'set confirm off', 'set debuginfod enabled off',
+             'set exec-file-mismatch off']
+    if twin:    # file = exec-file + symbol-file: with symbol-file alone gdb fetches the stripped binary from
+        # qemu at "target remote" and takes its (missing) symbols instead
+        lines.append('file %s' % twin)
+        if os.path.isdir(SRC):
+            lines.append('set substitute-path /src %s' % SRC)
+    else:
+        lines.append('# no unstripped twin of this e72rt: no symbols')
+        lines.append('set architecture arm')
+    lines += ['set arm fallback-mode thumb', 'target remote localhost:%d' % port, 'handle SIGALRM nostop noprint nopass']
+    if twin and has_symbol(twin, 'e72rr_break'):
+        lines.append('break e72rr_break')
+    else:
+        lines.append('# break e72rr_break: not in this build (no replay observers yet)')
+    lines.append('# then: continue; firmware breakpoints at even addresses (break *0xc63c230e)')
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
+class Trace(threading.Thread):
+    """reads qemu's -d exec,nochain log from a FIFO and keeps the firmware-range PCs"""
+    pat = re.compile(rb'^Trace \d+: 0x[0-9a-f]+ \[[0-9a-f]+/([0-9a-f]{16})/')
+
+    def __init__(self, fifo, out):
+        super().__init__(daemon=True)
+        self.fifo, self.out = fifo, out
+        self.tbs = self.kept = 0
+
+    def run(self):
+        ok = FW_RANGES
+        with open(self.fifo, 'rb') as f, open(self.out, 'w') as o:
+            for line in f:
+                m = self.pat.match(line)
+                if not m:
+                    continue
+                self.tbs += 1
+                pc = int(m.group(1), 16)
+                for lo, hi in ok:
+                    if lo <= pc < hi:
+                        o.write('%08x\n' % pc)
+                        self.kept += 1
+                        break
+
+
+def run(cmd, env, cwd, log, trace=None):
+    """runs qemu; the runtime's output to the terminal (or log); returns (status, e72rr lines)"""
+    keep = []
+    p = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=False)
+    lf = os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') if log else None    # private
+    try:
+        for raw in p.stdout:
+            line = raw.decode('utf-8', 'replace')
+            if line.startswith('e72rr:'):
+                keep.append(line.rstrip('\n'))
+            if lf:
+                lf.write(line)
+                if line.startswith('e72rr:'):
+                    sys.stderr.write(line)
+            else:
+                sys.stdout.write(line)
+    except KeyboardInterrupt:
+        p.send_signal(signal.SIGINT)
+    status = p.wait()
+    if lf:
+        lf.close()
+    if trace:
+        if trace.is_alive():    # qemu never opened its log (it failed early): let the reader see an end
+            try:
+                os.close(os.open(trace.fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        trace.join(timeout=60)
+    return status, keep
+
+
+def verdict(status, keep):
+    last = [x for x in keep if x.startswith('e72rr: replay') or x.startswith('e72rr: DIVERGENCE')]
+    text = last[-1][len('e72rr: '):] if last else 'no verdict line from the runtime'
+    if status == 0:
+        say('verdict: ok - %s (exit 0)' % text)
+    elif status == 2:
+        refusal = [x for x in keep if x.startswith('e72rr:')]
+        say('verdict: refused - %s (exit 2)' % (refusal[-1][len('e72rr: '):] if refusal else 'see the message above'))
+    elif status == 3:
+        div = [x for x in keep if x.startswith('e72rr: DIVERGENCE')]
+        fin = [x for x in keep if x.startswith('e72rr: replay')]
+        say('verdict: DIVERGENCE - %s%s (exit 3)' % (div[0][len('e72rr: '):] if div else text,
+                                                   ' | ' + fin[-1][len('e72rr: '):] if fin else ''))
+    elif status < 0:
+        say('verdict: qemu ended by signal %d (%s)' % (-status, e72rr.signal_name(-status)))
+        return 128 - status
+    else:
+        say('verdict: exit %d - %s' % (status, text))
+    return status
+
+
+def fake(a):
+    os.umask(0o077)             # the recording dir is private: images, recording, log
+    secs, out = a.fake
+    try:
+        secs = int(secs)
+    except ValueError:
+        refuse('--fake SECONDS OUTDIR: SECONDS is a whole number')
+    images = os.path.realpath(a.images or os.path.join(E72_PRIVATE, 'isasw', 'img'))
+    rt = os.path.realpath(a.rt or os.path.join(E72_VAR, 'out', 'cell', 'e72rt'))
+    for name in IMAGES + ('low-10000000.bin', 'low-11200000.bin'):
+        if not os.path.isfile(os.path.join(images, name)):
+            refuse('--images %s: %s missing (the fake devices need the 5 images and the low-memory dumps)' % (images, name))
+    if not os.path.isfile(rt):
+        refuse('%s: no such e72rt' % rt)
+    if a.imei:
+        imei_check(os.path.realpath(a.imei))
+    os.makedirs(out, mode=0o700, exist_ok=True)
+    os.chmod(out, 0o700)
+    if os.path.exists(os.path.join(out, 'rec.e72rr')):
+        refuse('%s already holds a recording' % out)
+    for name in IMAGES:
+        shutil.copyfile(os.path.join(images, name), os.path.join(out, name))
+        os.chmod(os.path.join(out, name), 0o600)
+    qemu = shutil.which('qemu-arm')
+    if not qemu:
+        refuse('qemu-arm not found')
+    rec = os.path.join(os.path.realpath(out), 'rec.e72rr')
+    env = {'PATH': '/usr/bin:/bin', 'E5RT_REC': rec, 'E5RT_REC_FAKEDEV': '1', 'E5RT_SIM_DEVICE': '/dev/rapuyama-sim',
+           'E5RT_OS_CLOCK': '1', 'E5RT_QUIET': '1'}
+    if a.imei:
+        env['E5RT_IMEI_FILE'] = os.path.realpath(a.imei)
+    digest = md5(rt)
+    u = os.uname()
+    meta = os.path.join(out, 'meta.txt')
+    with open(meta, 'w') as f:
+        f.write('e72rt flight recording %s (e72-replay --fake: fake devices, qemu-arm on the PC)\n' % os.path.realpath(out))
+        f.write('kernel: %s %s %s %s (host)\n' % (u.sysname, u.release, u.version, u.machine))
+        f.write('date: %s\n' % time.strftime('%Y-%m-%d %H:%M:%S %z'))
+        f.write('e72rt md5: %s\n' % digest)
+        for name in IMAGES:
+            f.write('image: %s %d bytes\n' % (name, os.path.getsize(os.path.join(out, name))))
+        f.write('debug.env: E5RT_REC=1 E5RT_QUIET=1 E5RT_REC_FAKEDEV=1\n')
+        f.write('start: %d s of fake devices\n' % secs)
+    cmd = [qemu, '-cpu', 'arm1176'] + a.qemu_arg + [rt, images, '--mdi', '/dev/rapuyama-mdi', '--backend', '/dev/rapuyama-isi',
+                                                    '--seconds', str(secs)]
+    say('recording %d s with fake devices into %s' % (secs, out))
+    with open(os.path.join(out, 'e72rt.log'), 'w') as lf:
+        st = subprocess.call(cmd, env=env, cwd=out, stdout=lf, stderr=subprocess.STDOUT)
+    with open(meta, 'a') as f:
+        f.write('end: e72rt exit status %d\n' % st)
+    closing = [x for x in open(os.path.join(out, 'e72rt.log'), errors='replace') if x.startswith('e72rr: recording')]
+    for line in closing:
+        sys.stderr.write(line)
+    if not os.path.exists(rec):
+        refuse('no recording written (see %s/e72rt.log)' % out)
+    if not os.path.isdir(os.path.join(E72_VAR, 'out', 'cell-debug', digest)):
+        say('note: %s is not in %s/out/cell-debug/: replay it with --rt %s' % (rt, E72_VAR, rt))
+    say('done: e72rt exit status %d; replay with: %s %s%s' % (st, sys.argv[0], out, ' --imei %s' % a.imei if a.imei else ''))
+    return 0 if closing else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split('\n\n', 1)[1])
+    ap.add_argument('recdir', nargs='?', help='recording dir (rec.e72rr, meta.txt, the images)')
+    ap.add_argument('--rt')
+    ap.add_argument('--imei')
+    ap.add_argument('--gdb', type=int, metavar='PORT')
+    ap.add_argument('--watch')
+    ap.add_argument('--dump')
+    ap.add_argument('--break', dest='brk')
+    ap.add_argument('--continue', dest='cont', action='store_true')
+    ap.add_argument('--exec-trace')
+    ap.add_argument('--quiet', action='store_true')
+    ap.add_argument('--env', action='append', default=[])
+    ap.add_argument('--log')
+    ap.add_argument('--qemu-arg', action='append', default=[])
+    ap.add_argument('--dry-run', action='store_true', help='print the command and its environment, run nothing')
+    ap.add_argument('--fake', nargs=2, metavar=('SECONDS', 'OUTDIR'))
+    ap.add_argument('--images')
+    argv = []
+    it = iter(sys.argv[1:])
+    for x in it:                # "--qemu-arg -d": the next word verbatim, a leading '-' too
+        argv.append('--qemu-arg=' + next(it, '') if x == '--qemu-arg' else x)
+    a = ap.parse_args(argv)
+    if a.fake:
+        return fake(a)
+    if not a.recdir:
+        ap.error('a recording dir (or --fake SECONDS OUTDIR)')
+    recdir = os.path.realpath(a.recdir if os.path.isdir(a.recdir) else os.path.dirname(a.recdir) or '.')
+    recfile = os.path.join(recdir, 'rec.e72rr') if os.path.isdir(a.recdir) else os.path.realpath(a.recdir)
+    if not os.path.isfile(recfile):
+        refuse('%s: no rec.e72rr' % a.recdir)
+    try:
+        rec = e72rr.Reader(recfile)
+    except e72rr.FormatError as e:
+        refuse(str(e))
+    h = rec.header
+    meta = e72rr.read_meta(recdir)
+    env = {'PATH': '/usr/bin:/bin'}
+    try:
+        if a.watch:
+            env['E5RT_WATCH'] = check_watch(a.watch)
+        if a.brk:
+            env['E5RT_REPLAY_BREAK'] = check_whens(a.brk)
+        if a.dump:
+            d, sep, w = a.dump.rpartition(':') if not re.fullmatch(r'[#\d.,]+', a.dump) else ('', '', a.dump)
+            ddir = os.path.realpath(d) if sep else os.path.join(recdir, 'dumps')
+            if len(ddir.encode()) >= DUMP_DIR:
+                raise ValueError('--dump: the dump dir %s is longer than the runtime takes (%d bytes)' % (ddir, DUMP_DIR - 1))
+            env['E5RT_REPLAY_DUMP'] = '%s:%s' % (ddir, check_whens(w))
+            if not a.dry_run:
+                os.makedirs(ddir, mode=0o700, exist_ok=True)
+        for e in a.env:
+            k, sep, v = e.partition('=')
+            if not sep or not re.fullmatch(r'E5RT_[A-Z0-9_]+', k):
+                raise ValueError('--env %s: E5RT_NAME=value' % e)
+            env[k] = v
+    except ValueError as e:
+        ap.error(str(e))
+    early_times(rec, [x for x in (a.brk, a.dump.rpartition(':')[2] if a.dump else None) if x])
+    rt, twin = find_binary(a, rec, meta)
+    tc = text_crc(rt, h.text_size)
+    if tc != h.text_crc:
+        msg = '%s: its .text CRC %s is not the recorded %08x (another build)' % (rt, '%08x' % tc if tc is not None else '-', h.text_crc)
+        if a.rt:
+            say('warning: ' + msg + ': the runtime will refuse it')
+        else:
+            refuse(msg)
+    images = {name: (size, crc) for name, size, crc in h.images}
+    for name in images:
+        p = os.path.join(recdir, name)
+        if not os.path.isfile(p):
+            refuse('%s: image %s missing (the replay takes the images from the recording dir)' % (recdir, name))
+    if 'E5RT_IMEI_FILE' in h.env_dict():
+        imei = os.path.realpath(a.imei or os.path.join(E72_PRIVATE, 'cell', 'imei'))
+        imei_check(imei)
+        env['E5RT_IMEI_FILE'] = imei
+    elif a.imei:
+        say('note: the recording ran without E5RT_IMEI_FILE: --imei ignored')
+    if a.cont:
+        env['E5RT_REPLAY_CONTINUE'] = '1'
+    if a.quiet:
+        env['E5RT_QUIET'] = '1'
+    qemu = shutil.which('qemu-arm')
+    if not qemu and not a.dry_run:
+        refuse('qemu-arm not found (Fedora: dnf install qemu-user)')
+    cmd = [qemu or 'qemu-arm', '-cpu', 'arm1176']
+    if a.gdb:
+        env['E5RT_REPLAY_WATCHDOG'] = '0'
+        cmd += ['-g', str(a.gdb)]
+    tmp = trace = None
+    if a.exec_trace and not a.dry_run:     # qemu writes its exec log into a FIFO, filtered here on the fly
+        tmp = tempfile.mkdtemp(prefix='e72-replay-')
+        fifo = os.path.join(tmp, 'exec')
+        os.mkfifo(fifo, 0o600)
+        trace = Trace(fifo, os.path.realpath(a.exec_trace))
+        trace.start()
+        cmd += ['-d', 'exec,nochain', '-D', fifo]
+    elif a.exec_trace:
+        cmd += ['-d', 'exec,nochain', '-D', '<fifo>']
+    cmd += a.qemu_arg + [rt, recdir, '--replay', recfile]
+    rec.close()
+    if a.gdb:
+        gf = os.path.join(recdir, 'e72-replay.gdb')
+        gdb_file(gf, a.gdb, twin)
+    if a.dry_run:
+        print('cd %s' % recdir)
+        print('env -i ' + ' '.join('%s=%s' % (k, v) for k, v in sorted(env.items())) + ' ' + ' '.join(cmd))
+        if a.gdb:
+            print('gdb -q -x %s' % gf)
+        return 0
+    if a.gdb:
+        say('qemu waits for gdb on port %d: in another terminal run\n  gdb -q -x %s\n(then "continue"; the replay '
+            'watchdog is off)' % (a.gdb, gf))
+    say('%s %s --replay %s (binary %s, %d image(s) from the recording dir)%s' % (
+        os.path.basename(rt), recdir, os.path.basename(recfile), rt, len(images),
+        '; observers: ' + ' '.join(k for k in sorted(env) if k in ('E5RT_WATCH', 'E5RT_REPLAY_DUMP', 'E5RT_REPLAY_BREAK'))
+        if any(k in env for k in ('E5RT_WATCH', 'E5RT_REPLAY_DUMP', 'E5RT_REPLAY_BREAK')) else ''))
+    try:
+        status, keep = run(cmd, env, recdir, a.log, trace)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if trace:
+        say('exec trace: %d TBs, %d in firmware ranges -> %s' % (trace.tbs, trace.kept, a.exec_trace))
+    return verdict(status, keep)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

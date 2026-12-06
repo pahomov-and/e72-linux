@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Colossal Cave
+Exec=adventure
+Icon=file
+Terminal=true
+Categories=Game;
+X-E72-Font=6x10
+X-E72-Trackpad=arrows

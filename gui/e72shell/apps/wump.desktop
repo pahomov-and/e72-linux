@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hunt the Wumpus
+Exec=wump
+Icon=eye
+Terminal=true
+Categories=Game;
+X-E72-Font=6x10
+X-E72-Trackpad=arrows

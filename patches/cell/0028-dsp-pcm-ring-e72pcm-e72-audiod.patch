@@ -1,0 +1,734 @@
+From: e72-linux
+Subject: [PATCH] dsppcm, e72pcm, e72-audiod: sound through the modem DSP's PCM ring
+
+dsppcm.c/h: the E6 port's PCM path (linux/isi-runtime/audio.c) on the E72: open the DSP's PCM stream
+(0x32), channel (0x3b) and route (0x3f), turn the output path on through the firmware's audio server
+(0x0b), keep the ring of 1920-byte blocks (2 planar channels x 240 frames x int32 Q23) filled and
+publish the write position (0x34), following the read position of 0x35.
+
+On the E72 the DSP's buffer request 0x30 is left out: Symbian's cdspcontrolserver sends it once per
+boot (only when the MDAIF driver's flag says it has not), and a second one makes the DSP fault (report
+38/15 ... e4 00 07). The answer Symbian kept in the MDAIF driver, read from a Symbian RAM dump, gives
+the ring: buffer 0 = 0xf000 bytes at DSP address 0x176c54 (physical 0x10176c54), the same in later
+boots. The DSP is addressed directly as device 0x7c (a Phonet route is added). 0x51 is not sent (its
+E72 length differs from the E6 one). The ring is written with word stores (uncached /dev/mem).
+
+e72pcm: a test tone (e72shell's Sound test runs it). First audible sound under Linux on the E72
+(2026-12-06, loudspeaker): the DSP consumes the ring at 48 kHz (384000 bytes/s).
+
+e72-audiod: ALSA playback, as the E6 port: programs play into snd-aloop (id Loopback, coherent_buffers
+from e72-kernel), the daemon reads hw:Loopback,1,0 (S16_LE, 2 ch, 48 kHz, raw ALSA ioctls) while the
+card's "PCM Slave Active" is set, and feeds the DSP. Volume from /etc/e72-volume. SCHED_FIFO 40.
+
+Needs the ACodec clock (rapuyama-acodec-clock.ko, loaded by dsppcm) and the e72-kernel CGC gate use
+count (the display GDMA shares the ACodec gate 0x28).
+---
+--- /dev/null
++++ b/linux/e5-cell/dsppcm.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0
++/* dsppcm: the modem DSP's PCM ring on the Nokia E72 (docs/audio.md, stage 5), after the E6 port's
++ * linux/isi-runtime/audio.c. Used by e72pcm (test tone) and e72-audiod (ALSA loopback bridge). */
++#ifndef DSPPCM_H
++#define DSPPCM_H
++#include <stdint.h>
++
++#define DSPPCM_BLOCK 1920u		/* 2 planar channels x 240 frames x int32 (Q23) = 5 ms at 48 kHz */
++#define DSPPCM_FRAMES 240u
++#define DSPPCM_ADDRESS 0x176c54ul	/* buffer 0 of the DSP's answer to 0x30, Symbian's MDAIF table */
++#define DSPPCM_SIZE 0xf000ul		/* 32 blocks */
++
++struct dsppcm {
++	volatile uint32_t *ring;	/* /dev/mem mapping of the ring (uncached) */
++	unsigned size;			/* bytes, a multiple of DSPPCM_BLOCK */
++	unsigned writepos, lastread;	/* byte offsets */
++	uint64_t written, consumed;
++	int fd, app, opened, channel, verbose;
++	unsigned char tid;
++};
++
++/* map the ring, add the Phonet route to the DSP, open the socket; load the ACodec clock module */
++int dsppcm_init(struct dsppcm *p, unsigned long address, unsigned long size, int verbose);
++/* one 240-frame block from interleaved s16 stereo (NULL = silence) at the write position, volume 0..256 */
++void dsppcm_put(struct dsppcm *p, const int16_t *frames, int volume);
++/* open the PCM stream, the channel, the route and the output path (audio server); blocks queued with
++ * dsppcm_put before are played first */
++int dsppcm_open(struct dsppcm *p);
++/* publish the write position; returns the bytes the DSP consumed since the last call, -1 on an error */
++int dsppcm_publish(struct dsppcm *p);
++/* bytes written and not yet consumed */
++static inline unsigned dsppcm_queued(const struct dsppcm *p) { return (unsigned)(p->written - p->consumed); }
++/* close everything dsppcm_open opened (also after a failed open); 0 = clean */
++int dsppcm_close(struct dsppcm *p);
++#endif
+--- /dev/null
++++ b/linux/e5-cell/dsppcm.c
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: GPL-2.0
++/* dsppcm: the modem DSP's PCM ring on the Nokia E72, see dsppcm.h.
++ *
++ * Protocol (E6 audio.c): DSP audio messages on ISI resource 0xf3, the firmware's audio server on 0x0b:
++ *   0x32 open/close the PCM stream (0x33, status at 4)  0x3b/0x3d open/close the channel (0x3c/0x3e)
++ *   0x3f route (0x40, status at 2)                       0x34 publish the write position (0x35 = read)
++ *   audio server: 00 register an app, 14 controls (the five of E6 audio_start), 04 unregister
++ * E72 differences: no 0x30 (Symbian sent it at its boot; a second one faults the DSP); the ring comes
++ * from Symbian's MDAIF table (dsppcm.h); the DSP is device 0x7c (Phonet route added); no 0x51. */
++#include "dsppcm.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <net/if.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++#include <linux/netlink.h>
++#include <linux/phonet.h>
++#include <linux/rtnetlink.h>
++
++#ifndef AF_PHONET
++#define AF_PHONET 35
++#endif
++#define DSP_DEV 0x7c
++#define ACODEC_KO "/card/linux/cell/rapuyama-acodec-clock.ko"
++
++static double now(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return t.tv_sec + t.tv_nsec / 1e9;
++}
++
++static int phonet_route(const char *ifname, uint8_t dev)
++{
++	struct {
++		struct nlmsghdr nh;
++		struct rtmsg rt;
++		char attrs[32];
++	} req;
++	memset(&req, 0, sizeof(req));
++	int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
++	if (nl < 0)
++		return -1;
++	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.rt));
++	req.nh.nlmsg_type = RTM_NEWROUTE;
++	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK;
++	req.rt.rtm_family = AF_PHONET;
++	req.rt.rtm_table = RT_TABLE_MAIN;
++	req.rt.rtm_protocol = RTPROT_STATIC;
++	req.rt.rtm_scope = RT_SCOPE_UNIVERSE;
++	req.rt.rtm_type = RTN_UNICAST;
++	req.rt.rtm_dst_len = 6;
++	struct rtattr *rta = (void *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
++	rta->rta_type = RTA_DST;
++	rta->rta_len = RTA_LENGTH(1);
++	*(uint8_t *)RTA_DATA(rta) = dev;
++	req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
++	rta = (void *)((char *)&req + req.nh.nlmsg_len);
++	rta->rta_type = RTA_OIF;
++	rta->rta_len = RTA_LENGTH(4);
++	*(uint32_t *)RTA_DATA(rta) = if_nametoindex(ifname);
++	req.nh.nlmsg_len += RTA_ALIGN(rta->rta_len);
++	if (send(nl, &req, req.nh.nlmsg_len, 0) < 0) {
++		close(nl);
++		return -1;
++	}
++	char buf[512];
++	ssize_t n = recv(nl, buf, sizeof(buf), 0);
++	close(nl);
++	struct nlmsghdr *nh = (void *)buf;
++	if (n < (ssize_t)sizeof(*nh) || nh->nlmsg_type != NLMSG_ERROR)
++		return -1;
++	int err = ((struct nlmsgerr *)NLMSG_DATA(nh))->error;
++	return err == 0 || err == -EEXIST ? 0 : -1;
++}
++
++static void hex(const char *what, const unsigned char *b, size_t n)
++{
++	printf("%s", what);
++	for (size_t i = 0; i < n && i < 32; i++)
++		printf(" %02x", b[i]);
++	printf(n > 32 ? " ...\n" : "\n");
++}
++
++/* body = message id + payload; reply[0] = transaction id, [1] = message id. Not cut short by signals:
++ * closing messages need their replies too. */
++static int exchange(struct dsppcm *p, int res, const unsigned char *body, size_t size, unsigned want,
++		    unsigned char *reply, int show)
++{
++	unsigned char m[160];
++	if (size + 1 > sizeof(m))
++		return -1;
++	while (recv(p->fd, reply, 256, MSG_DONTWAIT) > 0) {}
++	p->tid = (unsigned char)(p->tid >= 0x7f || p->tid < 0x50 ? 0x50 : p->tid + 1);
++	m[0] = p->tid;
++	memcpy(m + 1, body, size);
++	struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = (uint8_t)(res == 0xf3 ? DSP_DEV : 0), .spn_resource = (uint8_t)res};
++	if (show)
++		hex(res == 0xf3 ? ">> f3" : ">> 0b", m, size + 1);
++	if (sendto(p->fd, m, size + 1, 0, (void *)&to, sizeof(to)) != (ssize_t)size + 1) {
++		perror("dsppcm: ISI send");
++		return -1;
++	}
++	double end = now() + 2;
++	while (now() < end) {
++		struct pollfd pf = {.fd = p->fd, .events = POLLIN};
++		if (poll(&pf, 1, (int)((end - now()) * 1000) + 1) <= 0)
++			continue;
++		struct sockaddr_pn from;
++		socklen_t fl = sizeof(from);
++		ssize_t n = recvfrom(p->fd, reply, 256, 0, (void *)&from, &fl);
++		if (n < 2 || from.spn_resource != res || reply[0] != p->tid)
++			continue;
++		if (show)
++			hex("<<   ", reply, (size_t)n);
++		return reply[1] == want ? (int)n : -1;
++	}
++	fprintf(stderr, "dsppcm: no reply to %02x/%02x\n", res, body[0]);
++	return -1;
++}
++
++static int dsp(struct dsppcm *p, const unsigned char *body, size_t size, unsigned want, unsigned status_at)
++{
++	unsigned char r[256];
++	int n = exchange(p, 0xf3, body, size, want, r, p->verbose);
++	if (n < (int)status_at + 2 || r[status_at] || r[status_at + 1]) {
++		fprintf(stderr, "dsppcm: DSP message %02x failed\n", body[0]);
++		return -1;
++	}
++	return 0;
++}
++
++static const unsigned char open_pcm[] = {0x32, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x03, 0x02, 0x00, 0x00, 0x22};
++static const unsigned char close_pcm[] = {0x32, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x03, 0x02, 0x00, 0x00, 0x22};
++static const unsigned char open_channel[] = {0x3b, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x06, 0x00, 0x07};
++static const unsigned char close_channel[] = {0x3d, 0x00, 0x04};
++static const unsigned char route_open[129] = {0x3f, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x00, 0x07, 0x00, 0xff};
++static const unsigned char route_empty[129] = {0x3f, 0x00, 0xff};
++static const unsigned char ctl[5][32] = {	/* E6 audio_start, app id at [1] */
++	{0x14, 0, 0x06, 0, 0, 0, 0x01, 0x03, 0x08, 0x01, 0x00, 0x00, 0x0d, 0x00, 0x00},
++	{0x14, 0, 0x04, 0, 0, 0, 0x01, 0x03, 0x08, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00},
++	{0x14, 0, 0x04, 0, 0, 0, 0x01, 0x03, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00},
++	{0x14, 0, 0x05, 0, 0, 0, 0x02, 0x03, 0x08, 0x0c, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x08, 0x05, 0x00, 0x00, 0x10, 0x00, 0x00},
++	{0x14, 0, 0x05, 0, 0, 0, 0x03, 0x03, 0x08, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00},
++};
++static const size_t ctl_len[5] = {15, 15, 15, 23, 31};
++
++int dsppcm_init(struct dsppcm *p, unsigned long address, unsigned long size, int verbose)
++{
++	memset(p, 0, sizeof(*p));
++	p->fd = -1;
++	p->verbose = verbose;
++	if (size % DSPPCM_BLOCK || size < 8 * DSPPCM_BLOCK || address % 4 || address < 0x140000 || address + size > 0x1ff000) {
++		fprintf(stderr, "dsppcm: bad ring %#lx + %#lx\n", address, size);
++		return -1;
++	}
++	if (access("/sys/module/rapuyama_acodec_clock", F_OK)) {	/* the codec interface clock, CGC 0x22 */
++		int k = open(ACODEC_KO, O_RDONLY | O_CLOEXEC);
++		if (k < 0 || (syscall(SYS_finit_module, k, "", 0) && errno != EEXIST))
++			fprintf(stderr, "dsppcm: warning: ACodec clock module: %s\n", strerror(errno));
++		if (k >= 0)
++			close(k);
++	}
++	unsigned long physical = 0x10000000ul + address, page = physical & ~4095ul;
++	int mem = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
++	if (mem < 0) {
++		perror("dsppcm: /dev/mem");
++		return -1;
++	}
++	unsigned char *map = mmap(NULL, (physical - page) + size, PROT_READ | PROT_WRITE, MAP_SHARED, mem, (off_t)page);
++	close(mem);
++	if (map == MAP_FAILED) {
++		perror("dsppcm: mmap");
++		return -1;
++	}
++	p->ring = (volatile uint32_t *)(map + (physical - page));
++	p->size = (unsigned)size;
++	if (phonet_route("phonet0", DSP_DEV))
++		fprintf(stderr, "dsppcm: warning: Phonet route 0x%02x: %s\n", DSP_DEV, strerror(errno));
++	p->fd = socket(AF_PHONET, SOCK_DGRAM | SOCK_CLOEXEC, PN_PROTO_PHONET);
++	struct sockaddr_pn local = {.spn_family = AF_PHONET, .spn_dev = 0x6c, .spn_obj = 0};
++	if (p->fd < 0 || bind(p->fd, (void *)&local, sizeof(local))) {
++		perror("dsppcm: Phonet socket");
++		return -1;
++	}
++	return 0;
++}
++
++void dsppcm_put(struct dsppcm *p, const int16_t *frames, int volume)
++{
++	/* channel planes of 240 int32 each; word stores into the uncached ring */
++	volatile uint32_t *w = p->ring + p->writepos / 4;
++	for (unsigned ch = 0; ch < 2; ch++)
++		for (unsigned f = 0; f < DSPPCM_FRAMES; f++) {
++			int32_t s = frames ? (int32_t)frames[f * 2 + ch] * volume : 0;	/* s16 << 8 at volume 256 = Q23 */
++			w[ch * DSPPCM_FRAMES + f] = (uint32_t)s;
++		}
++	p->writepos = (p->writepos + DSPPCM_BLOCK) % p->size;
++	p->written += DSPPCM_BLOCK;
++}
++
++static int audio_start(struct dsppcm *p)
++{
++	unsigned char r[256], b[40];
++	const unsigned char reg[] = {0x00, 0x01, 0x00};
++	int n = exchange(p, 0x0b, reg, sizeof(reg), 0x01, r, p->verbose);
++	if (n < 4 || !r[2] || r[3])
++		return -1;
++	p->app = r[2];
++	for (unsigned i = 0; i < 5; i++) {
++		memcpy(b, ctl[i], ctl_len[i]);
++		b[1] = (unsigned char)p->app;
++		n = exchange(p, 0x0b, b, ctl_len[i], 0x15, r, p->verbose);
++		if (n < 4 || r[3])
++			return -1;
++	}
++	return 0;
++}
++
++int dsppcm_open(struct dsppcm *p)
++{
++	if (dsp(p, open_pcm, sizeof(open_pcm), 0x33, 4))
++		return -1;
++	p->opened = 1;
++	if (dsp(p, open_channel, sizeof(open_channel), 0x3c, 4))
++		return -1;
++	p->channel = 1;
++	if (dsp(p, route_open, sizeof(route_open), 0x40, 2) || audio_start(p))
++		return -1;
++	p->lastread = 0;
++	p->consumed = 0;
++	return 0;
++}
++
++int dsppcm_publish(struct dsppcm *p)
++{
++	unsigned w = p->writepos;
++	unsigned char m[13] = {0x34, 0, 0, (unsigned char)(w >> 24), (unsigned char)(w >> 16), (unsigned char)(w >> 8), (unsigned char)w,
++			       0, 5, 0, 1, 2, 0}, r[256];
++	int n = exchange(p, 0xf3, m, sizeof(m), 0x35, r, 0);
++	if (n != 8 || r[2] || r[3]) {
++		fprintf(stderr, "dsppcm: publish: bad reply (%d)\n", n);
++		return -1;
++	}
++	unsigned readpos = (unsigned)r[4] << 24 | (unsigned)r[5] << 16 | (unsigned)r[6] << 8 | r[7];
++	if (readpos >= p->size || readpos % 8) {
++		fprintf(stderr, "dsppcm: read position %u out of the ring\n", readpos);
++		return -1;
++	}
++	unsigned advance = (readpos + p->size - p->lastread) % p->size;
++	p->lastread = readpos;
++	p->consumed += advance;
++	if (p->consumed > p->written)	/* the DSP read past our data: underrun, it played stale blocks */
++		p->consumed = p->written;
++	return (int)advance;
++}
++
++int dsppcm_close(struct dsppcm *p)
++{
++	int failed = 0;
++	unsigned char r[256];
++	if (p->app) {
++		unsigned char b[] = {0x04, (unsigned char)p->app, 0x00};
++		exchange(p, 0x0b, b, sizeof(b), 0x05, r, p->verbose);
++		p->app = 0;
++	}
++	if (p->opened && dsp(p, close_pcm, sizeof(close_pcm), 0x33, 4))
++		failed = 1;
++	p->opened = 0;
++	if (p->channel) {
++		if (dsp(p, route_empty, sizeof(route_empty), 0x40, 2))
++			failed = 1;
++		if (dsp(p, close_channel, sizeof(close_channel), 0x3e, 4))
++			failed = 1;
++		p->channel = 0;
++	}
++	return failed ? -1 : 0;
++}
+--- /dev/null
++++ b/linux/e5-cell/e72pcm.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/* e72pcm: play a test tone through the modem DSP's PCM ring on the Nokia E72 (dsppcm.c).
++ *
++ * usage: e72pcm [-f Hz] [-t seconds, 0 = until SIGTERM/SIGINT] [-v volume %] [-q] [-a dsp-address] [-s ring-size] [-n]
++ * -n: only print the plan; -q: no message dump. A stop signal ends the tone and closes the stream
++ * properly. Prints "PLAYING <Hz> Hz" once the stream runs (e72shell's Sound test waits for it).
++ * Runs as SCHED_FIFO 40 (below the modem runtime's 50) if it may. Exit status: 0 played, 1 failed. */
++#include "dsppcm.h"
++#include <math.h>
++#include <sched.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <unistd.h>
++
++#define QUEUE 20	/* blocks kept ahead of the DSP: 100 ms */
++
++static volatile sig_atomic_t stopped;
++static void on_signal(int s) { (void)s; stopped = 1; }
++
++static double now(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return t.tv_sec + t.tv_nsec / 1e9;
++}
++
++static double phase, hz = 1000;
++static void tone(int16_t *f, double amp)
++{
++	for (unsigned i = 0; i < DSPPCM_FRAMES; i++) {
++		int16_t s = (int16_t)(sin(phase) * amp * 32767.0);
++		phase += 2 * M_PI * hz / 48000.0;
++		if (phase > 2 * M_PI)
++			phase -= 2 * M_PI;
++		f[i * 2] = f[i * 2 + 1] = s;
++	}
++}
++
++int main(int argc, char **argv)
++{
++	double seconds = 3, amp = 0.5;
++	unsigned long address = DSPPCM_ADDRESS, size = DSPPCM_SIZE;
++	int dry = 0, quiet = 0, c;
++	while ((c = getopt(argc, argv, "f:t:v:a:s:nq")) != -1) {
++		switch (c) {
++		case 'f': hz = atof(optarg); break;
++		case 't': seconds = atof(optarg); break;
++		case 'v': amp = atof(optarg) / 100.0; amp = amp < 0 ? 0 : amp > 1 ? 1 : amp; break;
++		case 'a': address = strtoul(optarg, NULL, 0); break;
++		case 's': size = strtoul(optarg, NULL, 0); break;
++		case 'n': dry = 1; break;
++		case 'q': quiet = 1; break;
++		default:
++			fprintf(stderr, "usage: e72pcm [-f Hz] [-t seconds|0] [-v volume%%] [-q] [-a dsp-address] [-s ring-size] [-n]\n");
++			return 2;
++		}
++	}
++	setvbuf(stdout, NULL, _IOLBF, 0);
++	printf("ring: DSP %#lx (physical %#lx), %lu bytes = %lu blocks; tone %.0f Hz, volume %.0f%%, %.1f s\n", address,
++	       0x10000000ul + address, size, size / DSPPCM_BLOCK, hz, amp * 100, seconds);
++	if (dry)
++		return 0;
++	signal(SIGINT, on_signal);
++	signal(SIGTERM, on_signal);
++	struct sched_param sp = {.sched_priority = 40};
++	if (sched_setscheduler(0, SCHED_FIFO, &sp))
++		perror("SCHED_FIFO (continuing)");
++
++	struct dsppcm p;
++	if (dsppcm_init(&p, address, size, !quiet))
++		return 1;
++	int16_t f[DSPPCM_FRAMES * 2];
++	for (unsigned i = 0; i < QUEUE; i++) {
++		tone(f, amp);
++		dsppcm_put(&p, f, 256);
++	}
++	int result = 1;
++	if (dsppcm_open(&p))
++		goto out;
++	printf("PLAYING %.0f Hz\n", hz);
++	double start = now();
++	unsigned rounds = 0, under = 0;
++	while (!stopped && (seconds <= 0 || now() - start < seconds)) {
++		int adv = dsppcm_publish(&p);
++		if (adv < 0)
++			goto out;
++		if (dsppcm_queued(&p) == 0)
++			under++;
++		while (dsppcm_queued(&p) < QUEUE * DSPPCM_BLOCK) {
++			tone(f, amp);
++			dsppcm_put(&p, f, 256);
++		}
++		if (!quiet && (rounds < 3 || !(rounds % 100)))
++			printf("round %u: +%d, queued %u\n", rounds, adv, dsppcm_queued(&p));
++		rounds++;
++	}
++	printf("played %.2f s: %llu bytes consumed by the DSP, %u rounds, %u underruns\n", now() - start,
++	       (unsigned long long)p.consumed, rounds, under);
++	result = 0;
++out:
++	if (dsppcm_close(&p))
++		result = 1;
++	return result;
++}
+--- /dev/null
++++ b/linux/e5-cell/e72-audiod.c
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0
++/* e72-audiod: ALSA playback on the Nokia E72 through the modem DSP (dsppcm.c), the E6 port's design
++ * (upstream linux/isi-runtime/audio.c): programs play into the snd-aloop loopback card (the default
++ * device, /etc/asound.conf), this daemon reads its capture side and feeds the DSP's PCM ring.
++ *
++ *   modprobe snd-aloop id=Loopback pcm_substreams=1 coherent_buffers=1   (e72-kernel: coherent_buffers)
++ *   playback: hw:Loopback,0,0 (through plug: any format, converted to S16_LE 48000 Hz stereo)
++ *   capture:  hw:Loopback,1,0, read here
++ *
++ * The DSP stream is opened while the loopback's "PCM Slave Active" control (device 1) says a program
++ * plays and closed when it stops, so the output path is off when nothing plays. Volume: LEVEL/MUTE of
++ * /etc/e72-volume (e72shell's side keys), applied in software. No alsa-lib: the ALSA control and PCM
++ * ioctls directly. Runs as SCHED_FIFO 40, below the modem runtime (50).
++ *
++ * usage: e72-audiod [-v] [-a dsp-address] [-s ring-size]     (-v: log the DSP messages) */
++#include "dsppcm.h"
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <sched.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++#include <sound/asound.h>
++
++#define QUEUE 20		/* blocks kept ahead of the DSP: 100 ms */
++#define PERIOD 960		/* capture period, frames (as E6) */
++#define BUFFER (PERIOD * 8)	/* capture buffer: 160 ms */
++#define VOLUME_FILE "/etc/e72-volume"
++
++static volatile sig_atomic_t stopped;
++static void on_signal(int s) { (void)s; stopped = 1; }
++
++static void msleep(unsigned ms)
++{
++	struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
++	nanosleep(&t, NULL);
++}
++
++/* ---- ALSA control: the loopback card and its "PCM Slave Active" ---- */
++static int find_card(char *ctlpath, size_t n)
++{
++	for (int c = 0; c < 8; c++) {
++		char p[32];
++		snprintf(p, sizeof(p), "/dev/snd/controlC%d", c);
++		int fd = open(p, O_RDONLY | O_CLOEXEC);
++		if (fd < 0)
++			continue;
++		struct snd_ctl_card_info info;
++		memset(&info, 0, sizeof(info));
++		int ok = !ioctl(fd, SNDRV_CTL_IOCTL_CARD_INFO, &info) && !strcmp((char *)info.driver, "Loopback");
++		close(fd);
++		if (ok) {
++			snprintf(ctlpath, n, "%s", p);
++			return c;
++		}
++	}
++	return -1;
++}
++
++static int slave_active(int ctl)
++{
++	struct snd_ctl_elem_value v;
++	memset(&v, 0, sizeof(v));
++	v.id.iface = SNDRV_CTL_ELEM_IFACE_PCM;
++	v.id.device = 1;
++	v.id.subdevice = 0;
++	snprintf((char *)v.id.name, sizeof(v.id.name), "PCM Slave Active");
++	if (ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_READ, &v))
++		return -1;
++	return v.value.integer.value[0] != 0;
++}
++
++/* ---- ALSA PCM: the loopback capture, S16_LE 2 x 48000 ---- */
++static struct snd_mask *mask(struct snd_pcm_hw_params *p, int n) { return &p->masks[n - SNDRV_PCM_HW_PARAM_FIRST_MASK]; }
++static struct snd_interval *ival(struct snd_pcm_hw_params *p, int n) { return &p->intervals[n - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL]; }
++static void set_mask(struct snd_pcm_hw_params *p, int n, unsigned bit)
++{
++	struct snd_mask *m = mask(p, n);
++	memset(m, 0, sizeof(*m));
++	m->bits[bit / 32] = 1u << (bit % 32);
++}
++static void set_int(struct snd_pcm_hw_params *p, int n, unsigned v)
++{
++	struct snd_interval *i = ival(p, n);
++	i->min = i->max = v;
++	i->integer = 1;
++}
++
++static int capture_open(int card)
++{
++	char path[40];
++	snprintf(path, sizeof(path), "/dev/snd/pcmC%dD1c", card);
++	int fd = open(path, O_RDWR | O_CLOEXEC);
++	if (fd < 0) {
++		fprintf(stderr, "%s: %s\n", path, strerror(errno));
++		return -1;
++	}
++	struct snd_pcm_hw_params hw;
++	memset(&hw, 0, sizeof(hw));
++	for (int n = SNDRV_PCM_HW_PARAM_FIRST_MASK; n <= SNDRV_PCM_HW_PARAM_LAST_MASK; n++)
++		memset(mask(&hw, n), 0xff, sizeof(struct snd_mask));
++	for (int n = SNDRV_PCM_HW_PARAM_FIRST_INTERVAL; n <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL; n++)
++		ival(&hw, n)->max = UINT_MAX;
++	hw.rmask = ~0u;
++	hw.info = ~0u;
++	set_mask(&hw, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
++	set_mask(&hw, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
++	set_mask(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
++	set_int(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
++	set_int(&hw, SNDRV_PCM_HW_PARAM_RATE, 48000);
++	set_int(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, PERIOD);
++	set_int(&hw, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, BUFFER);
++	if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw)) {
++		fprintf(stderr, "capture hw_params (S16_LE, 2 ch, 48000 Hz): %s; the player's format must match (plug)\n", strerror(errno));
++		close(fd);
++		return -1;
++	}
++	if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) || ioctl(fd, SNDRV_PCM_IOCTL_START)) {
++		fprintf(stderr, "capture start: %s\n", strerror(errno));
++		close(fd);
++		return -1;
++	}
++	return fd;
++}
++
++/* one 240-frame block; restarts the capture after an overrun. -1 = the device is gone */
++static int capture_block(int fd, int16_t *frames, unsigned *overruns)
++{
++	unsigned got = 0;
++	while (got < DSPPCM_FRAMES) {
++		struct snd_xferi x = {.buf = frames + got * 2, .frames = DSPPCM_FRAMES - got};
++		if (!ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &x)) {
++			got += (unsigned)x.result;
++			continue;
++		}
++		if (errno == EINTR && !stopped)
++			continue;
++		if (errno == EPIPE) {
++			(*overruns)++;
++			if (!ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) && !ioctl(fd, SNDRV_PCM_IOCTL_START))
++				continue;
++		}
++		return -1;
++	}
++	return 0;
++}
++
++/* ---- volume: /etc/e72-volume LEVEL=0..100, MUTE=0|1 -> 0..256 (square law) ---- */
++static int volume = 256;
++static struct timespec volume_mtime;
++static void volume_check(void)
++{
++	struct stat st;
++	if (stat(VOLUME_FILE, &st))
++		return;
++	if (st.st_mtim.tv_sec == volume_mtime.tv_sec && st.st_mtim.tv_nsec == volume_mtime.tv_nsec)
++		return;
++	volume_mtime = st.st_mtim;
++	FILE *f = fopen(VOLUME_FILE, "r");
++	int level = 100, mute = 0;
++	char l[48];
++	while (f && fgets(l, sizeof(l), f)) {
++		if (!strncmp(l, "LEVEL=", 6))
++			level = atoi(l + 6);
++		else if (!strncmp(l, "MUTE=", 5))
++			mute = atoi(l + 5);
++	}
++	if (f)
++		fclose(f);
++	level = level < 0 ? 0 : level > 100 ? 100 : level;
++	volume = mute ? 0 : level * level * 256 / 10000;
++}
++
++/* one stream: from "PCM Slave Active" until it ends */
++static void stream(struct dsppcm *p, int card, int ctl)
++{
++	unsigned overruns = 0, underruns = 0, rounds = 0;
++	int cap = capture_open(card);
++	if (cap < 0) {
++		while (!stopped && slave_active(ctl) == 1)	/* do not retry in a tight loop */
++			msleep(200);
++		return;
++	}
++	int16_t f[DSPPCM_FRAMES * 2];
++	p->writepos = 0;
++	p->written = 0;
++	volume_check();
++	for (unsigned i = 0; i < QUEUE && !stopped; i++) {
++		if (capture_block(cap, f, &overruns))
++			goto out;
++		dsppcm_put(p, f, volume);
++	}
++	if (dsppcm_open(p)) {
++		fprintf(stderr, "DSP stream open failed\n");
++		goto out;
++	}
++	printf("stream started\n");
++	while (!stopped) {
++		if (dsppcm_publish(p) < 0)
++			break;
++		if (dsppcm_queued(p) == 0)
++			underruns++;
++		while (!stopped && dsppcm_queued(p) < QUEUE * DSPPCM_BLOCK) {
++			if (capture_block(cap, f, &overruns))
++				goto out;
++			dsppcm_put(p, f, volume);
++		}
++		if (!(++rounds % 40)) {	/* every ~1 s */
++			volume_check();
++			if (slave_active(ctl) != 1)
++				break;
++		}
++	}
++out:
++	if (dsppcm_close(p))
++		fprintf(stderr, "DSP stream close failed\n");
++	close(cap);
++	printf("stream ended: %u rounds, %llu bytes played, %u capture overruns, %u DSP underruns\n", rounds,
++	       (unsigned long long)p->consumed, overruns, underruns);
++}
++
++int main(int argc, char **argv)
++{
++	unsigned long address = DSPPCM_ADDRESS, size = DSPPCM_SIZE;
++	int verbose = 0, c;
++	while ((c = getopt(argc, argv, "va:s:")) != -1) {
++		switch (c) {
++		case 'v': verbose = 1; break;
++		case 'a': address = strtoul(optarg, NULL, 0); break;
++		case 's': size = strtoul(optarg, NULL, 0); break;
++		default:
++			fprintf(stderr, "usage: e72-audiod [-v] [-a dsp-address] [-s ring-size]\n");
++			return 2;
++		}
++	}
++	setvbuf(stdout, NULL, _IOLBF, 0);
++	signal(SIGINT, on_signal);
++	signal(SIGTERM, on_signal);
++	signal(SIGHUP, on_signal);
++	struct sched_param sp = {.sched_priority = 40};
++	if (sched_setscheduler(0, SCHED_FIFO, &sp))
++		perror("SCHED_FIFO (continuing)");
++	char ctlpath[32];
++	int card = find_card(ctlpath, sizeof(ctlpath));
++	if (card < 0) {
++		fprintf(stderr, "no snd-aloop card (modprobe snd-aloop id=Loopback pcm_substreams=1 coherent_buffers=1)\n");
++		return 1;
++	}
++	int ctl = open(ctlpath, O_RDONLY | O_CLOEXEC);
++	struct dsppcm p;
++	if (ctl < 0 || dsppcm_init(&p, address, size, verbose))
++		return 1;
++	printf("e72-audiod: loopback card %d, DSP ring %#lx (%lu bytes)\n", card, address, size);
++	while (!stopped) {
++		int a = slave_active(ctl);
++		if (a < 0) {
++			fprintf(stderr, "PCM Slave Active: %s\n", strerror(errno));
++			return 1;
++		}
++		if (a)
++			stream(&p, card, ctl);
++		else
++			msleep(50);
++	}
++	return 0;
++}

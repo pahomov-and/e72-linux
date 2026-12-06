@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Editor
+Exec=nano
+Icon=edit
+Terminal=true
+X-E72-Cwd=/root

@@ -1,0 +1,7 @@
+#!/bin/sh
+# e72-sdl <program> [args]: run an SDL2 app on the E72 screen.
+# Our libSDL2 (sdl/: the e72fb driver = framebuffer + E72 keys + navi mouse)
+# comes first; Alpine's own libSDL2 stays for everything else. No sound yet.
+export LD_LIBRARY_PATH=/usr/lib/e72-sdl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_RENDER_DRIVER=software
+exec "$@"

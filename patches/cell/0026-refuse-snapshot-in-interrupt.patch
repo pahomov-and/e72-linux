@@ -1,0 +1,36 @@
+From: e72-linux
+Subject: [PATCH] e72rt: refuse a snapshot taken inside a firmware interrupt handler
+
+Flight recording rec/016: the first iteration asserted "os_rap.c: 1400:
+THIS_FUNCTION_CANNOT_BE_CALLED_FROM_INTERRUPT_CONTEXT" (exit 120). schedule's first call c63bf2f8 checks
+the byte c6835e3c, which is 1 while an interrupt handler runs; in the rec/016 snapshot it was 1 (rec/001..015:
+0). Like the preempted task of 0025, only a reboot (a new snapshot) helps: the runtime now says so and exits
+with status 3.
+---
+--- a/linux/e5-cell/sim/e5rt-sim.c
++++ b/linux/e5-cell/sim/e5rt-sim.c
+@@ -2198,6 +2198,14 @@
+ 			fprintf(stderr, "snapshot unusable: %u task(s) would return into Symbian code; reboot the phone for a new snapshot\n", bad);
+ 			return 3;
+ 		}
++		/* the snapshot caught the firmware inside an interrupt handler: the first schedule asserts
++		 * "THIS_FUNCTION_CANNOT_BE_CALLED_FROM_INTERRUPT_CONTEXT" (os_rap.c:1400, rec/016: flag 1,
++		 * rec/001..015 all 0) */
++		if (*(const uint8_t *)(uintptr_t)E72_IN_IRQ) {
++			fprintf(stderr, "snapshot unusable: taken inside a firmware interrupt handler (%08x = %u); reboot the phone for a new snapshot\n",
++				E72_IN_IRQ, *(const uint8_t *)(uintptr_t)E72_IN_IRQ);
++			return 3;
++		}
+ 	}
+ #endif
+ 	/* I/O windows the firmware may touch: private anonymous pages, no hardware */
+--- a/linux/e5-cell/sim/e72_fw091004.h
++++ b/linux/e5-cell/sim/e72_fw091004.h
+@@ -50,6 +50,7 @@
+ #define E72_SCHED		0xc6836204u	/* C E5 c6835c3c */
+ #define E72_TCB			0xc68362f0u	/* I sched+0xec: 48 x 0x14, +8 = saved SP (isasw-e72-map.md) */
+ #define E72_PREEMPT		0xc63c1a0au	/* I preemption entry from an interrupt: irq off, schedule, return (rec/013) */
++#define E72_IN_IRQ		0xc6835e3cu	/* I byte: 1 while an interrupt handler runs; schedule's first call c63bf2f8 asserts on it (os_rap.c:1400, rec/016) */
+ #define E72_HOST_QUEUE		0xc6836e00u	/* I E5 c6836838 (queue array c6836820 + 0x2f * 0x20) */
+ #define E72_TASK26_ENTRY	0xc63cf939u	/* C E5 c63ca065 */
+ #define E72_TASK28_ENTRY	0xc632aac1u	/* C E5 c6329389 */

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Icon=terminal
+X-E72-Builtin=term
+Exec=sh

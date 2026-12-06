@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Shell
+Exec=sh -l
+Icon=keyboard
+Terminal=true
+X-E72-Cwd=/root

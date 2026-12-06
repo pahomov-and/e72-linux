@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Amazon Queen
+Comment=Flight of the Amazon Queen
+Exec=e72-sdl scummvm queen
+Icon=play
+Categories=Game;
+X-E72-Trackpad=pointer

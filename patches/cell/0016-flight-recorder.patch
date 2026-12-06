@@ -1,0 +1,3842 @@
+From: e72-linux
+Subject: [PATCH] e5rt: flight recorder - record every firmware input on the phone, replay under qemu-arm
+
+E5RT_REC=<file> records every external input of a live run (e72rr.h has the format):
+- clock reads, poll/read/write, MDI STATUS/BUFFERS/GET/PUT, the DSP rx payloads the driver copies,
+  pool-2 reads, RAM drives, SIM trap, PMIC/ADC/IRQ, ISI frames from the backend, startup opens;
+- LEB128 varint records with a SAME shortcut, a 4 MiB ring drained by a writer thread (O_LARGEFILE,
+  at most 64 KB per write(), the ring space freed after each chunk); the main loop never waits for
+  the card: after a 1 s full-ring stall only the recording stops;
+- header: binary .text CRC, image CRCs, every E5RT_* variable (never the IMEI, only its file path),
+  glibc stack guard, /proc/cpu/alignment, uname; firmware state checkpoints every 128 iterations;
+- END record on every exit path (main's return, startup returns included, exit code, fatal signal,
+  watchdog, SIGTERM; while recording SIGINT/SIGHUP/SIGQUIT stop as cleanly as SIGTERM).
+e5rt <imgdir> --replay <file> (same static binary under qemu-arm -cpu arm1176) feeds the inputs back,
+checks every output (tx payloads, ISI frames, DSP_PUT blocks, checkpoints) and stops at the first
+divergence with the record number and file offset; E5RT_REPLAY_CONTINUE resyncs best-effort;
+E5RT_REPLAY_WATCHDOG (default 60 s, 0 = off; set 0 under gdb) ends a replay that stops taking records.
+A replay that fails during startup (bad IMEI file, missing image) says so and exits 2.
+Replay observers (never recorded, never change the verdict):
+- E5RT_WATCH=<addr>:<len>[,...] (up to 16 ranges, 1..4096 bytes) prints a range when it changes;
+- E5RT_REPLAY_DUMP=<dir>:<when>[,...] dumps the firmware regions at that point;
+- E5RT_REPLAY_BREAK=<when>[,...] calls the noinline e72rr_break(idx, vt_us) for gdb;
+  <when> = seconds of the recording's time base or #<record>; checked at every record taken and
+  after every C->firmware call (fw_entry_observer hook, ~6 instructions when unset).
+E5RT_REC_FAKEDEV=1: offline record/replay with emulated devices under qemu (no phone needed).
+Also: firmware traps (assert, reset, MDI ring dump, sbif_write failure) enter C through TRAP_STUB on
+a private 8-byte aligned 32 KB stack (glibc printf on the 4-byte aligned firmware task stack read
+64-bit varargs from the wrong slots and its ~10 KB frame overwrote firmware DATA); e72rr_end runs on
+its own stack; ISI_HOOK_VOID veneers scrub r0; PMIC caller address from hook_ctl; guard page at
+c66d0000 below the entry stack; stdout line-buffered (upstream's _IONBF had overridden 0006).
+Report payload CRCs are not printed (privacy). Adds e72rr.c (and -pthread) to the e5rt/e72rt lines
+of e5-cell/build.sh.
+---
+diff --git a/linux/e5-cell/build.sh b/linux/e5-cell/build.sh
+index a064def..ee77319 100755
+--- a/linux/e5-cell/build.sh
++++ b/linux/e5-cell/build.sh
+@@ -21,11 +21,12 @@ for p in pnping simprobe regpeek e5gprs; do
+ done
+ "${CC[@]}" -o "$OUT/e5rt-legacy" "$HERE/e5rt.c"
+ S="$HERE/sim"
+-"${CC[@]}" -I "$S" -o "$OUT/e5rt" "$S/e5rt-sim.c" "$S/sim_runtime.c" "$S/os_timer_runtime.c" \
+-	"$S/identity_runtime.c" "$S/kasumi_runtime.c"
+-# E72 (RM-530) fw 091.004: same sources behind sim/fwsel.h, plus the measurement tap (off by default)
++"${CC[@]}" -I "$S" -pthread -o "$OUT/e5rt" "$S/e5rt-sim.c" "$S/sim_runtime.c" "$S/os_timer_runtime.c" \
++	"$S/identity_runtime.c" "$S/kasumi_runtime.c" "$S/e72rr.c"
++# E72 (RM-530) fw 091.004: same sources behind sim/fwsel.h, plus the measurement tap (off by default);
++# both runtimes link the flight recorder e72rr.c (its writer thread: -pthread)
+ "${CC[@]}" -I "$S" -DE72_FW091004 -pthread -o "$OUT/e72rt" "$S/e5rt-sim.c" "$S/sim_runtime.c" \
+-	"$S/os_timer_runtime.c" "$S/identity_runtime.c" "$S/kasumi_runtime.c" "$S/meas_tap.c"
++	"$S/os_timer_runtime.c" "$S/identity_runtime.c" "$S/kasumi_runtime.c" "$S/meas_tap.c" "$S/e72rr.c"
+ if [ -n "${2:-}" ]; then
+ 	KB="$(cd "$2" && pwd)"
+ 	cp "$HERE/e5mem/e5mem.c" "$HERE/e5mem/Kbuild" "$OUT/"
+diff --git a/linux/e5-cell/sim/e5rt-sim.c b/linux/e5-cell/sim/e5rt-sim.c
+index 93fb31b..7e20642 100644
+--- a/linux/e5-cell/sim/e5rt-sim.c
++++ b/linux/e5-cell/sim/e5rt-sim.c
+@@ -20,6 +20,16 @@
+  *   e5rt <dir> --os-soak <seconds>      offline: simulated embedded SIM + OS timers on the real clock +
+  *                                       scheduler, no MDI (needs low-11200000.bin for the RAM drives)
+  *   e5rt <dir> --os-timer-selftest | --os-timer-live-selftest   upstream OS timer tests
++ *   E5RT_REC=<file> e5rt <dir> --mdi ...   e72-linux: record every input of the live run (e72rr.h);
++ *                                       SIGTERM (recording: also INT, HUP, QUIT) stops it cleanly
++ *   e5rt <dir> --replay <file>          e72-linux: replay a recording (qemu-arm -cpu arm1176, same binary);
++ *                                       E5RT_REPLAY_WATCHDOG=<s> (default 60, 0 = off) ends a replay that
++ *                                       takes no record for that long: a gdb session sets it to 0 (the
++ *                                       host wrapper does) or uses "handle SIGALRM nopass".
++ *                                       Observers (replay only, e72rr.h): E5RT_WATCH=<addr>:<len>,..
++ *                                       prints changes, E5RT_REPLAY_DUMP=<dir>:<when>,.. dumps memory,
++ *                                       E5RT_REPLAY_BREAK=<when>,.. calls e72rr_break (gdb); <when> =
++ *                                       seconds of the phone's CLOCK_MONOTONIC (1234.567) or #<record>
+  * One live start per Linux boot (the DSP ring state moves on). */
+ #define _GNU_SOURCE
+ #include <errno.h>
+@@ -42,6 +52,7 @@
+ #include "meas_tap.h"
+ #include "thumb_redirect.h"
+ #include "fw_entry.h"
++#include "e72rr.h"
+ #include <ctype.h>
+ #include <elf.h>
+ #include <sys/auxv.h>
+@@ -105,6 +116,7 @@ static void region(uint32_t address, size_t length)
+ 		fprintf(stderr, "map %08x+%zx: %s\n", address, length, p == MAP_FAILED ? strerror(errno) : "placed elsewhere");
+ 		exit(1);
+ 	}
++	e72rr_region(address, length);	/* e72-linux: the region table of the replay's observers (e72rr.h) */
+ }
+ 
+ /* ---- e72-linux: the firmware <-> C boundary, the same in every run (fw_entry.h) ---- */
+@@ -112,13 +124,15 @@ static void region(uint32_t address, size_t length)
+ #define FW_STR(x) FW_STR_(x)
+ #define FW_NEST 8	/* C -> firmware -> C hook -> firmware ...: levels with a save slot */
+ /* [0] firmware calls active, [1] the C lr while the slot is looked up; level d (1..FW_NEST) at
+- * [16 * d]: r4-r11, sp, lr of the C caller. A static area instead of pushes: a nested call can
++ * [16 * d]: r4-r11, sp, lr of the C caller, fn. A static area instead of pushes: a nested call can
+  * come from C code that runs on a small firmware task stack. */
+ __attribute__((used)) uint32_t fw_entry_ctl[16 * (FW_NEST + 1)] __attribute__((aligned(8)));
++__attribute__((used)) void (*fw_entry_observer)(uint32_t fn);	/* fw_entry.h */
+ __attribute__((used, noreturn)) void fw_entry_overflow(void)
+ {
+ 	static const char text[] = "firmware entry: more than " FW_STR(FW_NEST) " nested calls\n";
+ 	write(2, text, sizeof(text) - 1);
++	e72rr_end(RR_END_EXIT, 125);
+ 	_exit(125);
+ }
+ /* r0-r3 = a0-a3, [sp] = fn, more, n. The firmware must not see where the C caller's stack is
+@@ -140,6 +154,7 @@ __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_
+ 	"ldr r4, [r4, #4]\n"
+ 	"str r4, [r12, #36]\n"
+ 	"ldmia sp, {r4-r6}\n"		/* fn, more, n from the caller's stack */
++	"str r4, [r12, #40]\n"		/* fn, for fw_entry_observer */
+ 	"cmp lr, #1\n"
+ 	"ldreq sp, =" FW_STR(FW_ENTRY_TOP) "\n"	/* outermost: the fixed entry stack; nested: stay */
+ 	"sub sp, sp, r6, lsl #2\n"	/* more[0..n-1] as stack arguments, sp 8-byte aligned */
+@@ -162,7 +177,16 @@ __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_
+ 	"add r12, r12, r3, lsl #6\n"
+ 	"ldr sp, [r12, #32]\n"
+ 	"ldr lr, [r12, #36]\n"
++	"ldr r1, [r12, #40]\n"
+ 	"ldmia r12, {r4-r11}\n"
++	"ldr r12, =fw_entry_observer\n"	/* e72-linux: the replay's observers (NULL: return at once) */
++	"ldr r12, [r12]\n"
++	"cmp r12, #0\n"
++	"bxeq lr\n"
++	"push {r0, lr}\n"		/* the result and the C lr; sp stays 8-byte aligned */
++	"mov r0, r1\n"
++	"blx r12\n"			/* observer(fn) on the C caller's stack */
++	"pop {r0, lr}\n"
+ 	"bx lr\n.ltorg\n");
+ 
+ /* firmware -> C hooks: one copy of hook_tpl per hook in HOOK_PAGE, entered in ARM state from the
+@@ -171,8 +195,8 @@ __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_
+  * sp there; a hook the firmware calls inside another hook's firmware call is already on it.
+  * hook_ctl: [0] hooks active, [1] firmware sp of the outermost (shown by failure()), [2] parked lr */
+ __attribute__((used)) uint32_t hook_ctl[4];
+-extern const uint32_t hook_tpl[], hook_tpl_r1[], hook_tpl_fn[], hook_tpl_end[];
+-__asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r1, hook_tpl_fn, hook_tpl_end\nhook_tpl:\n"
++extern const uint32_t hook_tpl[], hook_tpl_r0[], hook_tpl_r1[], hook_tpl_fn[], hook_tpl_end[];
++__asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r0, hook_tpl_r1, hook_tpl_fn, hook_tpl_end\nhook_tpl:\n"
+ 	"ldr r12, 3f\n"
+ 	"str lr, [r12, #8]\n"
+ 	"ldr lr, [r12]\n"
+@@ -194,6 +218,7 @@ __asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r1, hook_tpl_fn, hoo
+ 	"ldr r2, [r12]\n"
+ 	"sub r2, r2, #1\n"
+ 	"str r2, [r12]\n"
++	"hook_tpl_r0: mov r0, r0\n"	/* mov r0, #0 for ISI_HOOK_VOID */
+ 	"hook_tpl_r1: mov r1, #0\n"	/* nop for ISI_HOOK_R1 */
+ 	"mov r2, #0\nmov r3, #0\nmov r12, #0\n"
+ 	"msr cpsr_f, #0\n"
+@@ -215,11 +240,19 @@ unsigned int isi_hook_redirect(void *code, uintptr_t target, unsigned int flags)
+ 	v[((uintptr_t)hook_tpl_fn - (uintptr_t)hook_tpl) / 4] = target;
+ 	if (flags & ISI_HOOK_R1)
+ 		v[((uintptr_t)hook_tpl_r1 - (uintptr_t)hook_tpl) / 4] = 0xe1a00000;	/* mov r0, r0 */
++	if (flags & ISI_HOOK_VOID)
++		v[((uintptr_t)hook_tpl_r0 - (uintptr_t)hook_tpl) / 4] = 0xe3a00000;	/* mov r0, #0 */
+ 	__builtin___clear_cache((char *)v, (char *)v + size);
+ 	return isi_thumb_redirect(code, (uintptr_t)v);
+ }
+ void fw_entry_init(void)
+ {
++	/* e72-linux: no access below the entry stack (the probe page is under it) */
++	if (mmap((void *)(uintptr_t)FW_ENTRY_GUARD, 0x1000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
++		 -1, 0) != (void *)(uintptr_t)FW_ENTRY_GUARD) {
++		fprintf(stderr, "map %08x (entry stack guard): %s\n", FW_ENTRY_GUARD, strerror(errno));
++		exit(1);
++	}
+ 	region(FW_ENTRY_STACK, FW_ENTRY_TOP - FW_ENTRY_STACK);
+ 	region(HOOK_STACK, HOOK_TOP - HOOK_STACK);
+ 	if (mmap((void *)(uintptr_t)HOOK_PAGE, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+@@ -290,25 +323,42 @@ static void fill(const char *dir, const char *name, off_t offset, uint32_t addre
+ 	close(fd);
+ }
+ 
+-static void firmware_assert(uint32_t expression, uint32_t file, uint32_t line)
++/* e72-linux: the firmware's assert, reset and MDI ring dump traps (trap() below, entered in ARM
++ * state) come on a firmware task stack: 4-byte aligned, inside DATA, a few hundred bytes. Their
++ * reports run on trap_stack instead: glibc's printf reads 64-bit arguments (the recorder's summary,
++ * the replay's verdict in e72rr_end) from the wrong slots without the AAPCS 8-byte alignment and
++ * takes ~10 KB for stderr, and frames under the firmware sp would overwrite the DATA the reset
++ * report shows (task stack guards, the caller's buffers). The stub parks the firmware's r4-r7, sp
++ * and lr in trap_regs, keeps r0-r3 (the handler's arguments) and jumps to the handler, which never
++ * returns. sbif_invalid goes the same way (sbif_write is a callback on the SBIF task's stack). */
++__attribute__((used)) uint32_t trap_regs[6];	/* r4-r7, sp, lr of the trapped code */
++__attribute__((used)) uint64_t trap_stack[4096];	/* 32 KB */
++#define TRAP_STUB(stub, handler) \
++	".arm\n.type " #stub ",%function\n" #stub ":\n" \
++	"ldr r12, =trap_regs\n" \
++	"stmia r12, {r4-r7}\n" \
++	"str sp, [r12, #16]\n" \
++	"str lr, [r12, #20]\n" \
++	"ldr sp, =trap_stack+32768\n" \
++	"b " #handler "\n.ltorg\n"
++void assert_entry(void), reset_entry(void), ring_panic_entry(void);
++_Noreturn void sbif_invalid(const char *reason);
++__asm__(".text\n.balign 4\n" TRAP_STUB(assert_entry, firmware_assert) TRAP_STUB(reset_entry, e5rt_firmware_reset)
++	TRAP_STUB(ring_panic_entry, ring_panic) TRAP_STUB(sbif_invalid, sbif_report));
++
++__attribute__((used, noreturn)) void firmware_assert(uint32_t expression, uint32_t file, uint32_t line)
+ {
+ 	fprintf(stderr, "firmware assertion: expr=%08x file=%08x line=%u\n", expression, file, line);
+ 	if (expression >= CODE && expression < CODE + CODE_SIZE && file >= CODE && file < CODE + CODE_SIZE)
+ 		fprintf(stderr, "%.192s: %u: %.192s\n", (char *)(uintptr_t)file, line, (char *)(uintptr_t)expression);
++	e72rr_end(RR_END_EXIT, 120);
+ 	_exit(120);
+ }
+ 
+-uint32_t e5rt_reset_regs[4];	/* r4-r7 of the firmware caller (reset_entry) */
+-void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, uint32_t unused3, uint32_t caller);
+-/* the thumb trap enters here in ARM state: keep r4-r7, pass the firmware lr as 5th argument */
+-__attribute__((naked)) static void reset_entry(void)
+-{
+-	__asm__ volatile("ldr r3, =e5rt_reset_regs\n\tstm r3, {r4-r7}\n\tpush {lr}\n\tbl e5rt_firmware_reset\n\t.ltorg\n");
+-}
+-void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, uint32_t unused3, uint32_t caller)
++/* reset(reason): the caller is the firmware lr, r4-r7 what it was working on (trap_regs) */
++__attribute__((used, noreturn)) void e5rt_firmware_reset(uint32_t reason)
+ {
+-	(void)unused1; (void)unused2; (void)unused3;
+-	fprintf(stderr, "firmware reset requested: %08x (called from %08x)\n", reason, caller);
++	fprintf(stderr, "firmware reset requested: %08x (called from %08x)\n", reason, trap_regs[5]);
+ 	if (reason == 6)	/* task switch c6658af4: a task stack guard lost its 0xaaaaaaaa canary */
+ 		for (unsigned t = 0; t < 48; t++) {
+ 			if (stack_guard_broken(t)) {
+@@ -327,21 +377,23 @@ void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, ui
+ 			}
+ 		}
+ 	for (unsigned r = 0; r < 4; r++) {	/* what the caller was working on (e.g. the parsed message) */
+-		uint32_t v = e5rt_reset_regs[r];
++		uint32_t v = trap_regs[r];
+ 		fprintf(stderr, "r%u=%08x", r + 4, v);
+ 		if (v >= DATA + 16 && v + 112 <= DATA + DATA_SIZE)
+ 			for (unsigned i = 0; i < 112; i++)
+ 				fprintf(stderr, "%s%02x", i % 16 ? " " : "\n  ", ((unsigned char *)(uintptr_t)(v - 16))[i]);
+ 		fprintf(stderr, "\n");
+ 	}
++	e72rr_end(RR_END_EXIT, 121);
+ 	_exit(121);
+ }
+ 
+-static void ring_panic(uint32_t text)
++__attribute__((used, noreturn)) void ring_panic(uint32_t text)
+ {
+ 	volatile uint32_t *ap = (void *)(uintptr_t)0xc601bce0u, *dsp = (void *)(uintptr_t)0xc601bdf0u;
+ 	fprintf(stderr, "MDI ring panic from %08lx: %.80s (ap hdr %08x, dsp hdr %08x)\n",
+-		(unsigned long)(uintptr_t)__builtin_return_address(0), (char *)(uintptr_t)text, ap[0], dsp[0]);
++		(unsigned long)trap_regs[5], (char *)(uintptr_t)text, ap[0], dsp[0]);
++	e72rr_end(RR_END_EXIT, 123);
+ 	_exit(123);
+ }
+ 
+@@ -374,6 +426,9 @@ static unsigned msgs_head, msgs_tail, msgs_printed, msgs_dropped;
+ static uint32_t (*send_task_original)(uint32_t, uint32_t);
+ static uint32_t (*const current_task)(void) = (void *)(uintptr_t)FW(0xc63bdbc9u, E72_FW_CURRENT_TASK);
+ static uint64_t monotonic_ms(void);
++/* e72-linux: the time stamp of the hook and of probe_c, taken once per serve iteration: no
++ * clock_gettime on a firmware stack (its frame there would differ between the phone and a replay) */
++static uint32_t log_ms;
+ static uint32_t send_task_hook(uint32_t task, uint32_t message)
+ {
+ 	if (msg_armed) {
+@@ -390,10 +445,10 @@ static uint32_t send_task_hook(uint32_t task, uint32_t message)
+ 		}
+ 		if (hs_trace && !hs_d8_ms && message >= DATA && message + 10 <= DATA + DATA_SIZE &&
+ 		    ((const uint8_t *)(uintptr_t)message)[3] == 0xed && ((const uint8_t *)(uintptr_t)message)[9] == 0xd8)
+-			hs_d8_ms = (uint32_t)monotonic_ms();	/* first CELL_DCH slot report */
++			hs_d8_ms = log_ms;	/* first CELL_DCH slot report */
+ 		if (msgs_head - msgs_tail < 2048) {
+ 			typeof(msgs[0]) *r = &msgs[msgs_head % 2048];
+-			r->ms = (uint32_t)monotonic_ms();
++			r->ms = log_ms;
+ 			r->to = task;
+ 			r->from = current_task();
+ 			r->n = message >= DATA && message + 64 <= DATA + DATA_SIZE ? 10 : 0;
+@@ -545,7 +600,7 @@ __attribute__((used)) uint32_t probe_c(uint32_t id, const uint32_t *regs)
+ 		if (msg_armed && probes[id].logged < 300 && probe_head - probe_tail < 4096) {
+ 			probes[id].logged++;
+ 			typeof(probe_ring[0]) *r = &probe_ring[probe_head % 4096];
+-			r->ms = (uint32_t)monotonic_ms();
++			r->ms = log_ms;
+ 			r->id = id;
+ 			r->r[0] = regs[0]; r->r[1] = regs[1]; r->r[2] = regs[2]; r->r[3] = regs[3];
+ 			r->lr = regs[5];
+@@ -705,6 +760,20 @@ static void msg_trace_flush(void)
+  *   or 20 s after arming without one. Files in E5RT_HS_DIR (default /tmp/hs). */
+ static volatile sig_atomic_t hs_stop;	/* SIGTERM: leave the serve loop, print the summary */
+ static void hs_term(int sig) { (void)sig; hs_stop = 1; }
++/* e72-linux: SIGTERM is the clean stop, its handler on the altstack (it can come while firmware runs
++ * on a task stack in DATA; task 0x2f has 0x68 bytes, a frame would land under the firmware sp). A
++ * recording stops the same way on SIGINT, SIGHUP and SIGQUIT (the ring flushed, END written:
++ * e72rr.h); without E5RT_REC and in a replay those keep their default action. */
++static void stop_signals(void (*handler)(int))
++{
++	struct sigaction st = {.sa_handler = handler, .sa_flags = SA_ONSTACK};
++	sigaction(SIGTERM, &st, NULL);
++	if (e72rr_mode == E72RR_RECORD) {
++		sigaction(SIGINT, &st, NULL);
++		sigaction(SIGHUP, &st, NULL);
++		sigaction(SIGQUIT, &st, NULL);
++	}
++}
+ static const char *hs_dir = "/tmp/hs";
+ static uint32_t hs_arm_ms, hs_done;	/* hs_done bits: 1 base, 2 dch1, 4 dch3, 8 no-d8 */
+ static struct { uint32_t ms, a, b, c; uint8_t op; } hs_ops[1024];
+@@ -764,8 +833,7 @@ static void hs_install(void)
+ 		hs_dir = getenv("E5RT_HS_DIR");
+ 	mkdir(hs_dir, 0700);
+ 	signal(SIGCHLD, SIG_IGN);
+-	struct sigaction st = {.sa_handler = hs_term, .sa_flags = SA_ONSTACK};	/* e72-linux: as in main */
+-	sigaction(SIGTERM, &st, NULL);
++	stop_signals(hs_term);	/* e72-linux: as in main */
+ 	fprintf(stderr, "hs trace installed (cache services, tx 06 payloads, snapshots in %s)\n", hs_dir);
+ }
+ static void hs_file(const char *tag, const char *what, const void *p, size_t size)
+@@ -829,8 +897,10 @@ static void hs_snapshot(const char *tag)
+ 		alarm(0);
+ 		hs_file(tag, "priv-ap", (const void *)(uintptr_t)DATA, DATA_SIZE);
+ 		hs_file(tag, "priv-dsp", (const void *)(uintptr_t)DSP_BUF, 0x80000);
+-		hs_real(tag, "real-ap", FW("1fd50000", "17d50000"), 0, DATA_SIZE, 0);	/* /dev/mem refuses it: e5mem */
+-		hs_real(tag, "real-dsp", "10000000", 0x140000, 0x80000, 0);	/* e5mem too: no new mapping of the DSP window (its kernel alias already existed in the good xg28) */
++		if (!e72rr_replaying()) {	/* e72-linux: a replay has no real memory */
++			hs_real(tag, "real-ap", FW("1fd50000", "17d50000"), 0, DATA_SIZE, 0);	/* /dev/mem refuses it: e5mem */
++			hs_real(tag, "real-dsp", "10000000", 0x140000, 0x80000, 0);	/* e5mem too: no new mapping of the DSP window (its kernel alias already existed in the good xg28) */
++		}
+ 		_exit(0);
+ 	}
+ 	if (pid < 0)
+@@ -889,9 +959,9 @@ static void patches(void)
+ 	word(FW(0xc6658ce4, E72_GET_CPSR), 0xe3a00013);	/* get CPSR -> SVC mode */
+ 	word(FW(0xc6658ce8, (E72_GET_CPSR+4u)), 0xe12fff1e);
+ 	word(FW(0xc6658da4, E72_CACHE_BARRIER), 0xe12fff1e);	/* cache barrier -> bx lr */
+-	trap(FW_ASSERT, (void (*)())firmware_assert);
++	trap(FW_ASSERT, assert_entry);	/* e72-linux: the handlers on trap_stack */
+ 	trap(FW_RESET, reset_entry);
+-	trap(FW(0xc63c9d30, E72_FW_RING_DUMP), (void (*)())ring_panic);	/* MDI ring dump + reset 0xd (diagnostic) */
++	trap(FW(0xc63c9d30, E72_FW_RING_DUMP), ring_panic_entry);	/* MDI ring dump + reset 0xd (diagnostic) */
+ 	/* DSP measurement frames (res 0x38 msg 0x15, from dev 0x7c) with a type-1 sub-block whose u16 at +6
+ 	 * is 0 make the sub-block parser c635492c call reset 0xa after it has already handled the block
+ 	 * (phone xo2/xo5: the DSP keeps the radio session it had under Symbian). Development patch: NOP the
+@@ -918,6 +988,7 @@ static const char *pool_dump;
+ static void terminate(int sig)
+ {
+ 	(void)sig;
++	e72rr_end(RR_END_EXIT, 143);
+ 	if (pool_dump) {
+ 		int fd = open(pool_dump, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+ 		if (fd >= 0) {
+@@ -937,12 +1008,19 @@ static void failure(int sig, siginfo_t *info, void *context)
+ {
+ 	if (sig == SIGSEGV && isi_sim_fault(info, context))
+ 		return;	/* a trapped SIM register access, forwarded to the bridge */
++	if (sig == SIGALRM && e72rr_watchdog())
++		return;	/* e72-linux: a replay that is slow, not stuck (e72rr.h) */
+ 	ucontext_t *uc = context;
+ 	char text[200];
+ 	int n = snprintf(text, sizeof(text), "signal %d at %08lx pc %08lx lr %08lx sp %08lx\n", sig,
+ 			 (unsigned long)(uintptr_t)info->si_addr, (unsigned long)uc->uc_mcontext.arm_pc,
+ 			 (unsigned long)uc->uc_mcontext.arm_lr, (unsigned long)uc->uc_mcontext.arm_sp);
+ 	write(2, text, n);
++	if (sig == SIGBUS && info->si_code == BUS_ADRALN) {	/* e72-linux: qemu-arm; the phone's kernel fixes these up */
++		n = snprintf(text, sizeof(text), "unaligned access at pc %08lx (fixed up on the phone: /proc/cpu/alignment)\n",
++			     (unsigned long)uc->uc_mcontext.arm_pc);
++		write(2, text, n);
++	}
+ 	if (hs_trace) {	/* the last cache-service calls before the fault */
+ 		n = snprintf(text, sizeof(text), "hs counts %u %u %u %u %u, task %02x, last:", hs_count[0], hs_count[1], hs_count[2], hs_count[3], hs_count[4], ((uint8_t *)(uintptr_t)SCHED)[2]);
+ 		for (unsigned i = hs_head > 4 ? hs_head - 4 : 0; i < hs_head && n < 180; i++)
+@@ -967,6 +1045,7 @@ static void failure(int sig, siginfo_t *info, void *context)
+ 		text[n++] = '\n';
+ 		write(2, text, n);
+ 	}
++	e72rr_end(RR_END_SIGNAL, sig);
+ 	_exit(122);
+ }
+ 
+@@ -1095,9 +1174,11 @@ static int dsp_tx_selftest(void)
+ static unsigned char sbif_store[0xfc000];
+ static int sbif_attached;
+ static unsigned sbif_writes;
+-static _Noreturn void sbif_invalid(const char *reason)
++/* sbif_invalid(reason): the trap stub above, then this on trap_stack */
++__attribute__((used, noreturn)) void sbif_report(const char *reason)
+ {
+ 	fprintf(stderr, "private SBIF: %s\n", reason);
++	e72rr_end(RR_END_EXIT, 124);
+ 	_exit(124);
+ }
+ static int sbif_guest(uintptr_t p, unsigned size)
+@@ -1193,7 +1274,7 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
+ 	if (n > 0x80000u - offset)
+ 		n = 0x80000u - offset;
+ 	struct rapuyama_mdi_put put = {.offset = offset, .size = n, .buffer = (uintptr_t)(DSP_BUF + offset)};
+-	if (ioctl(fd, RAPUYAMA_MDI_DSP_PUT, &put)) {
++	if (e72rr_ioctl(RR_S_DSP_PUT, fd, RAPUYAMA_MDI_DSP_PUT, &put)) {
+ 		if (ul_put_errors++ < 3)
+ 			fprintf(stderr, "uplink TB put dsp %06x: %s\n", dsp, strerror(errno));
+ 		if (errno == ENOTTY) {
+@@ -1212,9 +1293,10 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
+ 		printf("\n");
+ 	}
+ 	if (ul_puts++ < 5) {
+-		/* first few: read the real window back through e5mem (debugfs, no lasting mapping) */
++		/* first few: read the real window back through e5mem (debugfs, no lasting mapping; e72-linux:
++		   only printed, not recorded: a replay says "unavailable") */
+ 		static uint8_t back[UL_TB_SIZE];
+-		int in = open(FW("/sys/kernel/debug/e5mem/10000000", "/sys/kernel/debug/e72mem/10000000"), O_RDONLY);
++		int in = e72rr_replaying() ? -1 : open(FW("/sys/kernel/debug/e5mem/10000000", "/sys/kernel/debug/e72mem/10000000"), O_RDONLY);
+ 		ssize_t got = in < 0 ? -1 : pread(in, back, n, 0x140000 + offset);
+ 		if (in >= 0)
+ 			close(in);
+@@ -1288,6 +1370,8 @@ static unsigned lat61[6], wake_rx[6], rx_gap_long;
+ static uint32_t lat61_max, wake_rx_max, rx_gap_max;
+ static uint64_t now_us(void)
+ {
++	if (e72rr_replaying())	/* e72-linux: log clocks follow the recorded firmware clock */
++		return e72rr_virtual_us();
+ 	struct timespec t;
+ 	clock_gettime(CLOCK_MONOTONIC, &t);
+ 	return (uint64_t)t.tv_sec * 1000000u + t.tv_nsec / 1000;
+@@ -1454,6 +1538,7 @@ static int pool2_fd = -2;
+ static unsigned pool2_gets, pool2_errors;
+ static uint32_t outside_last[2];
+ static uint64_t dsp_get_bytes;
++static unsigned dsp_get_site = RR_S_DSP_GET;	/* e72-linux: the recorder's call site (firmware trap or dealloc tags) */
+ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
+ {
+ 	dsp_get_calls++;
+@@ -1469,9 +1554,9 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
+ 		return;
+ 	if (end >= start && start >= DSP_BUF + 0x80000u && end < DSP_BUF + 0xd0000u) {
+ 		if (pool2_fd == -2)
+-			pool2_fd = open("/sys/kernel/debug/e72mem/pool2", O_RDONLY | O_CLOEXEC);
++			pool2_fd = e72rr_open(RR_S_OPEN_POOL2, "/sys/kernel/debug/e72mem/pool2", O_RDONLY | O_CLOEXEC);
+ 		uint32_t n = end - start + 1;
+-		if (pool2_fd < 0 || pread(pool2_fd, (void *)(uintptr_t)start, n, start - (DSP_BUF + 0x80000u)) != (ssize_t)n)
++		if (pool2_fd < 0 || e72rr_pread(RR_S_POOL2, pool2_fd, (void *)(uintptr_t)start, n, start - (DSP_BUF + 0x80000u)) != (ssize_t)n)
+ 			pool2_errors++;
+ 		else
+ 			pool2_gets++;
+@@ -1494,7 +1579,7 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
+ 	for (uint32_t a = start; a <= end;) {
+ 		uint32_t n = end - a + 1 > 8192 ? 8192 : end - a + 1;
+ 		struct rapuyama_mdi_get get = {.offset = a - DSP_BUF, .size = n, .buffer = a};
+-		if (ioctl(mdi, RAPUYAMA_MDI_DSP_GET, &get)) {
++		if (e72rr_ioctl(dsp_get_site, mdi, RAPUYAMA_MDI_DSP_GET, &get)) {
+ 			dsp_get_errors++;
+ 			if (errno == ENOTTY)
+ 				dsp_get = 0;
+@@ -1551,7 +1636,9 @@ static int dealloc_tags_refresh(uint32_t *d)
+ 	for (int k = 0; k < 3; k++) {
+ 		uint32_t p = list[(found + k) & 127];
+ 		if (!d[field[k]]) {
++			dsp_get_site = RR_S_DSP_GET_TAGS;
+ 			dsp_get_c(p - 4, p - 1);
++			dsp_get_site = RR_S_DSP_GET;
+ 			d[field[k]] = __builtin_bswap32(*(const volatile uint32_t *)(uintptr_t)(p - 4));
+ 		}
+ 		fprintf(stderr, "mdi dealloc tag %d: buffer %08x tag %08x\n", k, p, d[field[k]]);
+@@ -1586,7 +1673,7 @@ static int mdi_forward(void)
+ 					tx_scan((const uint8_t *)(uintptr_t)(DATA + off), size);
+ 			}
+ 		}
+-		ssize_t n = write(mdi, d, sizeof(d));
++		ssize_t n = e72rr_write(RR_S_MDI_WRITE, mdi, d, sizeof(d));
+ 		if (n == sizeof(d) && is61 && msg_armed && t_last_rx)
+ 			lat_add(lat61, &lat61_max, (uint32_t)(now_us() - t_last_rx));
+ 		if (n < 0 && errno == EAGAIN)
+@@ -1620,7 +1707,7 @@ static int mdi_pump(void)
+ 	struct rapuyama_mdi_status st;
+ 	uint32_t d[4];
+ 	ssize_t n;
+-	if (ioctl(mdi, RAPUYAMA_MDI_STATUS, &st)) {
++	if (e72rr_ioctl(RR_S_MDI_STATUS_PUMP, mdi, RAPUYAMA_MDI_STATUS, &st)) {
+ 		fprintf(stderr, "mdi status failed: %s\n", strerror(errno));
+ 		return 1;
+ 	}
+@@ -1636,7 +1723,7 @@ static int mdi_pump(void)
+ 		fw_enter0(FW_MDI_EVENT_IRQ);
+ 		schedule();
+ 	}
+-	while ((n = read(mdi, d, sizeof(d))) == sizeof(d)) {
++	while ((n = e72rr_read(RR_S_MDI_READ, mdi, d, sizeof(d))) == sizeof(d)) {
+ 		if (msg_armed) {
+ 			uint64_t t = now_us();
+ 			if (!rx_since_wake++ && t_wake)
+@@ -1713,7 +1800,7 @@ static int drain(void)
+ 				printf(" %02x", r[j]);
+ 			printf("\n");
+ 		}
+-		if (backend >= 0 && write(backend, r, size) != (ssize_t)size) {
++		if (backend >= 0 && e72rr_write(RR_S_ISI_WRITE, backend, r, size) != (ssize_t)size) {
+ 			static unsigned dropped;	/* phonet0 down (nobody up yet) or full: drop, like a radio link */
+ 			if (errno != ENETDOWN && errno != ENOBUFS && errno != EAGAIN) {
+ 				fprintf(stderr, "backend write failed: %s\n", strerror(errno));
+@@ -1741,20 +1828,10 @@ static int ramdrives(void)
+ 		fprintf(stderr, "unsupported SBIF RAM drive table\n");
+ 		return 1;
+ 	}
+-	int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+-	if (fd < 0) {
+-		perror("/dev/mem");
+-		return 1;
+-	}
+-	void *phys = mmap(NULL, RAMDRIVES_SIZE, PROT_READ, MAP_SHARED, fd, RAMDRIVES_PA);
+-	close(fd);
+-	if (phys == MAP_FAILED) {
+-		perror("RAM drives");
+-		return 1;
+-	}
++	/* e72-linux: /dev/mem -> the copy in e72rr.c (recorded; a replay takes the recorded bytes) */
+ 	region(RAMDRIVES, RAMDRIVES_SIZE);
+-	memcpy((void *)(uintptr_t)RAMDRIVES, phys, RAMDRIVES_SIZE);
+-	munmap(phys, RAMDRIVES_SIZE);
++	if (e72rr_ramdrives(RAMDRIVES_PA, (void *)(uintptr_t)RAMDRIVES, RAMDRIVES_SIZE))
++		return 1;
+ 	const unsigned char *d = (void *)(uintptr_t)RAMDRIVES;
+ 	printf("SBIF RAM drives 9/10: private copy of pa %08x, headers %02x%02x%02x%02x / %02x%02x%02x%02x\n", RAMDRIVES_PA,
+ 	       d[0], d[1], d[2], d[3], d[0x7e000], d[0x7e001], d[0x7e002], d[0x7e003]);
+@@ -1764,10 +1841,23 @@ static int ramdrives(void)
+ static int serve(unsigned seconds);
+ static uint64_t monotonic_ms(void)
+ {
++	if (e72rr_replaying())	/* e72-linux: as now_us */
++		return e72rr_virtual_us() / 1000;
+ 	struct timespec t;
+ 	clock_gettime(CLOCK_MONOTONIC, &t);
+ 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+ }
++/* e72-linux: the replay compares this CRC with the recorded one at checkpoint iterations (e72rr.h) */
++static uint32_t checkpoint(uint32_t crc)
++{
++	const uint32_t own[3] = {forwarded, seen_tx, seen_event};
++	crc = e72rr_crc32(crc, (const void *)(uintptr_t)(HOST_QUEUE - 0x2fu * 0x20u), 0x30 * 0x20);	/* 48 task queues */
++	crc = e72rr_crc32(crc, (const void *)(uintptr_t)(SCHED + 2), 1);	/* current task */
++	crc = e72rr_crc32(crc, (const void *)(uintptr_t)MDI_AP, 0x220);	/* both MDI rings */
++	crc = e72rr_crc32(crc, (const void *)(uintptr_t)0xc603334cu, 8);	/* emulated counters */
++	crc = e72rr_crc32(crc, own, sizeof(own));
++	return isi_os_timer_checkpoint(isi_sim_checkpoint(crc));
++}
+ static unsigned os_fired;	/* firmware timers expired on the Linux clock (E5RT_OS_CLOCK=1) */
+ /* offline: RAM drives from the low-memory dump (pa 0x11200000) */
+ static void ramdrives_from_dump(const char *dir)
+@@ -1782,7 +1872,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
+ 	sbif_attach();
+ 	struct rapuyama_mdi_status st;
+ 	uint32_t buffers = 1;
+-	mdi = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++	mdi = e72rr_open(RR_S_OPEN_MDI, device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+ 	if (mdi < 0) {
+ 		perror(device);
+ 		return 1;
+@@ -1801,7 +1891,8 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
+ 		buffers = 2;
+ 		printf("DSP buffer window mapped directly\n");
+ 	}
+-	if (ioctl(mdi, RAPUYAMA_MDI_BUFFERS, &buffers) || ioctl(mdi, RAPUYAMA_MDI_STATUS, &st) || st.version != 2) {
++	if (e72rr_ioctl(RR_S_MDI_BUFFERS, mdi, RAPUYAMA_MDI_BUFFERS, &buffers) ||
++	    e72rr_ioctl(RR_S_MDI_STATUS_SETUP, mdi, RAPUYAMA_MDI_STATUS, &st) || st.version != 2) {
+ 		perror("mdi setup");
+ 		return 1;
+ 	}
+@@ -1820,14 +1911,14 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
+ 			return 1;
+ 		memcpy(p, m, sizeof(m));
+ 		printf("probe: version request to dev %02x resource %02x\n", probe_dev, probe_res);
+-		alarm(2);
++		e72rr_alarm(2);
+ 		send(p);
+-		alarm(0);
++		e72rr_alarm(0);
+ 	}
+ 	if (getenv("E5RT_PERIPH_WATCH"))
+ 		periph_init();
+ 	if (packet_device) {
+-		backend = open(packet_device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++		backend = e72rr_open(RR_S_OPEN_BACKEND, packet_device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+ 		if (backend < 0) {
+ 			perror(packet_device);
+ 			return 1;
+@@ -1835,11 +1926,12 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
+ 		printf("backend %s attached, serving %s\n", packet_device, seconds ? "a while" : "until killed");
+ 		return serve(seconds);
+ 	}
+-	for (uint64_t end = monotonic_ms() + seconds * 1000ull; monotonic_ms() < end;) {
++	for (uint64_t end = monotonic_ms() + seconds * 1000ull; e72rr_iter(RR_S_ITER_LIVE, monotonic_ms() < end, checkpoint);) {
+ 		struct pollfd w[2] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = isi_sim_fd(), .events = POLLIN}};
+-		if (poll(w, isi_sim_embedded() ? 2 : 1, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
++		log_ms = (uint32_t)monotonic_ms();
++		if (e72rr_poll(RR_S_POLL_LIVE, w, isi_sim_embedded() ? 2 : 1, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
+ 			return 1;
+-		alarm(2);
++		e72rr_alarm(2);
+ 		sbif_service();
+ 		isi_sim_service();
+ 		isi_identity_report();
+@@ -1847,9 +1939,9 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
+ 		schedule();
+ 		if (mdi_pump() || drain())
+ 			return 1;
+-		alarm(0);
++		e72rr_alarm(0);
+ 	}
+-	if (ioctl(mdi, RAPUYAMA_MDI_STATUS, &st))
++	if (e72rr_ioctl(RR_S_MDI_STATUS_END, mdi, RAPUYAMA_MDI_STATUS, &st))
+ 		return 1;
+ 	printf("mdi status ap=%08x dsp=%08x rx=%u tx=%u event=%u\n", st.ap, st.dsp, st.rx_interrupts, st.tx_interrupts, st.event_interrupts);
+ 	printf("os timers fired %u\n", os_fired);
+@@ -1862,13 +1954,16 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
+ static int serve(unsigned seconds)
+ {
+ 	static unsigned char frame[65541];
+-	for (uint64_t end = monotonic_ms() + seconds * 1000ull; (!seconds || monotonic_ms() < end) && !hs_stop;) {
++	/* e72-linux: in a replay the recording decides when the loop ends (e72rr_iter) */
++	for (uint64_t end = monotonic_ms() + seconds * 1000ull;
++	     e72rr_iter(RR_S_ITER_SERVE, (!seconds || monotonic_ms() < end) && !hs_stop, checkpoint);) {
+ 		struct pollfd w[3] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = backend, .events = POLLIN}, {.fd = isi_sim_fd(), .events = POLLIN}};
+-		if (poll(w, isi_sim_embedded() ? 3 : 2, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
++		if (e72rr_poll(RR_S_POLL_SERVE, w, isi_sim_embedded() ? 3 : 2, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
+ 			return 1;
+ 		t_wake = now_us();
++		log_ms = (uint32_t)(t_wake / 1000);
+ 		rx_since_wake = 0;
+-		alarm(2);
++		e72rr_alarm(2);
+ 		sbif_service();
+ 		isi_sim_service();
+ 		isi_identity_report();
+@@ -1877,7 +1972,7 @@ static int serve(unsigned seconds)
+ 		if (mdi_pump())
+ 			return 1;
+ 		if (w[1].revents & POLLIN) {
+-			ssize_t n = read(backend, frame, sizeof(frame));
++			ssize_t n = e72rr_read(RR_S_ISI_READ, backend, frame, sizeof(frame));
+ 			if (n < 0 && errno != EAGAIN && errno != EINTR)
+ 				return 1;
+ 			if (n > 0) {
+@@ -1904,7 +1999,7 @@ static int serve(unsigned seconds)
+ 		}
+ 		if (drain())
+ 			return 1;
+-		alarm(0);
++		e72rr_alarm(0);
+ 		if (msg_trace)
+ 			msg_trace_flush();
+ 		probe_flush();	/* the probe ring is only filled while the message trace is armed */
+@@ -1967,9 +2062,14 @@ static int serve(unsigned seconds)
+ 	return 0;
+ }
+ 
+-int main(int argc, char **argv)
++static int e5rt_main(int argc, char **argv)
+ {
+ 	setvbuf(stdout, NULL, _IOLBF, 0);	/* e72-linux: a log file keeps the last lines before a fault */
++	/* e72-linux: E5RT_REC=<file> records the live mode, "--replay <file>" replays a recording with
++	   the recorded argv and settings (e72rr.h); first, so the replay pins glibc's guard before use */
++	int rr = e72rr_init(&argc, &argv);
++	if (rr)
++		return rr;
+ 	if (getenv("E5RT_FIFO")) {	/* e72-linux: GSM/GPRS answers the DSP every 20 ms block */
+ 		struct sched_param sp = {.sched_priority = atoi(getenv("E5RT_FIFO"))};
+ 		if (sp.sched_priority < 1 || sp.sched_priority > 50 || sched_setscheduler(0, SCHED_FIFO, &sp))
+@@ -2012,7 +2112,8 @@ int main(int argc, char **argv)
+ 		fprintf(stderr, "usage: e5rt <images dir> [--dsp-selftest | --dsp-tx-selftest | --mdi <dev> [--probe dev:res] [--seconds n, 0 = forever] [--backend /dev/rapuyama-isi]]\n");
+ 		return 2;
+ 	}
+-	setvbuf(stdout, NULL, _IONBF, 0);
++	/* e72-linux: stdout stays line-buffered (above; upstream made it unbuffered here: one write()
++	   per printf piece on the phone) */
+ 	stack_t alt = {.ss_sp = altstack, .ss_size = sizeof(altstack)};
+ 	sigaltstack(&alt, NULL);
+ 	struct sigaction sa = {.sa_sigaction = failure, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+@@ -2021,11 +2122,8 @@ int main(int argc, char **argv)
+ 	sigaction(SIGBUS, &sa, NULL);
+ 	sigaction(SIGALRM, &sa, NULL);
+ 	pool_dump = getenv("E5RT_POOL_DUMP");
+-	/* e72-linux: on the altstack too: SIGTERM can come while firmware runs on a task stack in DATA
+-	   (task 0x2f has 0x68 bytes), its frame would be written under the firmware sp */
+-	struct sigaction st = {.sa_handler = pool_dump ? terminate : hs_term, .sa_flags = SA_ONSTACK};
+-	sigaction(SIGTERM, &st, NULL);	/* else: leave the serve loop and print the summary */
+-	alarm(15);
++	stop_signals(pool_dump ? terminate : hs_term);	/* else: leave the serve loop and print the summary */
++	e72rr_alarm(15);
+ 
+ 	image(argv[1], "10480000.bin", CODE, CODE_SIZE);
+ #if FW_E72
+@@ -2144,7 +2242,7 @@ int main(int argc, char **argv)
+ 			if (!strcmp(argv[i], "--backend"))
+ 				packet_device = argv[i + 1];
+ 		}
+-		alarm(0);
++		e72rr_alarm(0);
+ 		if (isi_sim_embedded())
+ 			isi_sim_attach();
+ 		if (os_live)
+@@ -2152,7 +2250,7 @@ int main(int argc, char **argv)
+ #if MEAS_TAP
+ 		meas_tap_init();	/* E5RT_MEAS_TAP=<file|fifo>, off by default */
+ #endif
+-		return live(argv[3], probe_dev, probe_res, seconds, packet_device);
++		return live(argv[3], probe_dev, probe_res, seconds, packet_device);	/* e72-linux: END in main */
+ 	}
+ 	if (identity_test)
+ 		return isi_identity_selftest();
+@@ -2336,3 +2434,13 @@ int main(int argc, char **argv)
+ 	puts("E5 native ARM firmware: 100 MTC version request/reply/free cycles passed");
+ 	return 0;
+ }
++
++/* e72-linux: every return of the runtime, an early one too (bad IMEI file, setup errors), ends a
++ * recording with END "main returned <status>"; a replay compares its own return with it (e72rr.h).
++ * Other modes: e72rr_end does nothing. */
++int main(int argc, char **argv)
++{
++	int r = e5rt_main(argc, argv);
++	e72rr_end(RR_END_RETURN, r);
++	return r;
++}
+diff --git a/linux/e5-cell/sim/e72rr.c b/linux/e5-cell/sim/e72rr.c
+new file mode 100644
+index 0000000..7030b7f
+--- /dev/null
++++ b/linux/e5-cell/sim/e72rr.c
+@@ -0,0 +1,2204 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* e72-linux: the e72rt flight recorder and replayer. Modes, call sites, file format: e72rr.h */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/utsname.h>
++#include "fwsel.h"
++#include "sim_bridge.h"
++#include "fw_entry.h"
++#include "e72rr.h"
++
++#define DATA 0xc6800000u
++#define DATA_SIZE 0x280000u
++#define DATA_PA FW(0x1fd50000u, E72_DATA_PA)
++#define DSP_BUF 0xcb500000u
++#define DSP_SIZE 0x80000u
++#define SECURE 0xc6b00000u
++#define SRAM 0xc6018000u	/* the MDI rings at c601bce0 */
++#define RAMDRIVES 0xcb600000u
++#define RR_VERSION 1
++#define RR_HEADER_FIXED 56
++#define RR_RING (4u << 20)	/* bytes, a power of two */
++#define RR_CKPT_EVERY 128	/* iterations between checkpoint CRCs */
++#define RR_VFD 0x7000		/* replay and fake devices: the fd of an open at site s is RR_VFD + s */
++#define RR_SAME 0x80
++#define RR_FIELDS 8
++#define RR_PAYLOAD_MAX (64u << 20)	/* bound for a decoded payload length */
++
++struct rr_mdi_status { uint32_t version, ap, dsp, rx, tx, ev; };
++struct rr_mdi_put { uint32_t offset, size; uint64_t buffer; };
++#define RR_IOC_STATUS _IOR('M', 0, struct rr_mdi_status)
++#define RR_IOC_BUFFERS _IOW('M', 1, uint32_t)
++#define RR_IOC_PUT _IOW('M', 2, struct rr_mdi_put)
++#define RR_IOC_GET _IOW('M', 3, struct rr_mdi_put)
++
++extern char **environ;
++
++int e72rr_mode;
++static int rr_fake;
++static const char *rr_imgdir;
++static uint64_t rr_iters, rr_clk_prev, rr_virtual;
++static struct rr_mdi_status rr_st;	/* MDI_STATUS delta base (record and replay keep their own) */
++static uint8_t rr_io[65536];		/* main thread: file CRCs, payload compares */
++
++static const struct { const char *name; uint8_t fields, payload; } rr_kinds[RR_KINDS] = {
++	[RR_CLK] = {"CLK", 1, 0}, [RR_POLL] = {"POLL", 6, 0}, [RR_MDI_STATUS] = {"MDI_STATUS", 8, 0},
++	[RR_MDI_READ] = {"MDI_READ", 7, 1}, [RR_MDI_WRITE] = {"MDI_WRITE", 7, 1}, [RR_MDI_DSP_GET] = {"MDI_DSP_GET", 5, 1},
++	[RR_MDI_DSP_PUT] = {"MDI_DSP_PUT", 5, 0}, [RR_POOL2_PREAD] = {"POOL2_PREAD", 5, 1},
++	[RR_MDI_BUFFERS] = {"MDI_BUFFERS", 4, 1}, [RR_RAMDRIVES] = {"RAMDRIVES", 3, 1}, [RR_ISI_READ] = {"ISI_READ", 3, 1},
++	[RR_ISI_WRITE] = {"ISI_WRITE", 4, 1}, [RR_SIM_READ] = {"SIM_READ", 3, 0}, [RR_SIM_IOCTL] = {"SIM_IOCTL", 8, 0},
++	[RR_SIM_MMIO] = {"SIM_MMIO", 8, 0}, [RR_OPEN] = {"OPEN", 2, 0}, [RR_ITER] = {"ITER", 0, 0},
++	[RR_CKPT] = {"CKPT", 1, 0}, [RR_END] = {"END", 5, 1},
++};
++static const char *const rr_site_name[RR_SITES] = {
++	[RR_S_CLK_HAL_WAIT] = "hal-wait", [RR_S_CLK_HAL_SERVICE] = "hal-service", [RR_S_CLK_HAL_FIRED] = "hal-fired",
++	[RR_S_CLK_HAL_CREATE] = "hal-create", [RR_S_CLK_HAL_REMAINING] = "hal-remaining", [RR_S_CLK_DELAY] = "delay",
++	[RR_S_CLK_DELAY_FIRST] = "delay-first", [RR_S_CLK_DELAY_END] = "delay-end", [RR_S_CLK_SIM_TRACE] = "sim-trace",
++	[RR_S_CLK_SIM_EVENT] = "sim-event", [RR_S_CLK_SIM_DIAG] = "sim-diag", [RR_S_CLK_OS_REMAINING] = "os-remaining",
++	[RR_S_CLK_OS_CANCEL] = "os-cancel", [RR_S_CLK_OS_CREATE] = "os-create", [RR_S_CLK_OS_NEXT] = "os-next",
++	[RR_S_CLK_OS_ELAPSED] = "os-elapsed", [RR_S_CLK_OS_REBASE] = "os-rebase", [RR_S_CLK_OS_ATTACH] = "os-attach",
++	[RR_S_CLK_OS_SERVICE] = "os-service", [RR_S_CLK_OS_SELFTEST] = "os-selftest", [RR_S_ITER_SERVE] = "serve",
++	[RR_S_ITER_LIVE] = "live", [RR_S_POLL_SERVE] = "serve", [RR_S_POLL_LIVE] = "live", [RR_S_OPEN_SIM] = "sim",
++	[RR_S_OPEN_MDI] = "mdi", [RR_S_OPEN_BACKEND] = "backend", [RR_S_OPEN_POOL2] = "pool2",
++	[RR_S_MDI_BUFFERS] = "setup", [RR_S_MDI_STATUS_SETUP] = "setup", [RR_S_MDI_STATUS_PUMP] = "pump",
++	[RR_S_MDI_STATUS_END] = "end", [RR_S_MDI_READ] = "pump", [RR_S_MDI_WRITE] = "forward",
++	[RR_S_DSP_GET] = "invalidate", [RR_S_DSP_GET_TAGS] = "dealloc-tags", [RR_S_DSP_PUT] = "ul-tb",
++	[RR_S_POOL2] = "invalidate", [RR_S_RAMDRIVES] = "live", [RR_S_ISI_READ] = "serve", [RR_S_ISI_WRITE] = "drain",
++	[RR_S_SIM_PROBE] = "probe", [RR_S_SIM_READ] = "service", [RR_S_SIM_TRAP] = "trap", [RR_S_REG_TRACE] = "trace",
++	[RR_S_REG_RX_BATCH] = "rx-batch", [RR_S_REG_DIAG] = "diag", [RR_S_PMIC_READ] = "pmic-read",
++	[RR_S_PMIC_WRITE] = "pmic-write", [RR_S_PMIC_GAZOO_MASK] = "gazoo-mask", [RR_S_PMIC_GAZOO_PENDING] = "gazoo-pending",
++	[RR_S_ADC] = "adc", [RR_S_IRQ] = "irq", [RR_S_IRQ_REENABLE] = "irq-reenable", [RR_S_END] = "end",
++};
++/* the image files of <imgdir> the runtime loads (e5rt-sim.c main) */
++static const char *const rr_images[] = {
++	"10480000.bin", FW("1fd50000.bin", "17d50000.bin"), FW("1ffe0000.bin", "17fe0000.bin"),
++	FW("1fb60000.bin", "17b60000.bin"), FW("100ec000.bin", "100db000.bin"),
++};
++
++static uint32_t crc_table[256];
++uint32_t e72rr_crc32(uint32_t crc, const void *p, size_t n)
++{
++	const uint8_t *b = p;
++	if (!crc_table[1])
++		for (uint32_t i = 0; i < 256; i++) {
++			uint32_t c = i;
++			for (int k = 0; k < 8; k++)
++				c = c & 1 ? 0xedb88320u ^ c >> 1 : c >> 1;
++			crc_table[i] = c;
++		}
++	crc = ~crc;
++	while (n--)
++		crc = crc_table[(crc ^ *b++) & 255] ^ crc >> 8;
++	return ~crc;
++}
++static uint64_t zz(int64_t v) { return (uint64_t)v << 1 ^ (uint64_t)(v >> 63); }
++static int64_t unzz(uint64_t v) { return (int64_t)(v >> 1) ^ -(int64_t)(v & 1); }
++static unsigned put_varint(uint8_t *b, uint64_t v)
++{
++	unsigned n = 0;
++	if (v >> 32)
++		for (; v >= 0x80; v >>= 7)
++			b[n++] = (uint8_t)v | 0x80;
++	uint32_t w = (uint32_t)v;	/* nearly every field: 32-bit arithmetic only */
++	for (; w >= 0x80; w >>= 7)
++		b[n++] = (uint8_t)w | 0x80;
++	b[n++] = (uint8_t)w;
++	return n;
++}
++static uint64_t mono_ns(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return (uint64_t)t.tv_sec * 1000000000u + t.tv_nsec;
++}
++/* async-signal-safe: open/read/close */
++static uint32_t read_small(const char *path, char *buf, uint32_t size)
++{
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	uint32_t n = 0;
++	ssize_t r;
++	if (fd < 0)
++		return 0;
++	while (n < size && (r = read(fd, buf + n, size - n)) > 0)
++		n += r;
++	close(fd);
++	return n;
++}
++static int file_crc(const char *dir, const char *name, uint32_t *size, uint32_t *crc)
++{
++	char path[512];
++	snprintf(path, sizeof(path), "%s/%s", dir, name);
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -1;
++	uint32_t s = 0, c = 0;
++	ssize_t n;
++	while ((n = read(fd, rr_io, sizeof(rr_io))) > 0) {
++		c = e72rr_crc32(c, rr_io, n);
++		s += n;
++	}
++	close(fd);
++	*size = s;
++	*crc = c;
++	return n < 0 ? -1 : 0;
++}
++/* rx: what the kernel copied into the DSP window with descriptor d (mdi.c mdi_rx_buffer) */
++static uint32_t rx_payload(const uint32_t d[4], uint32_t *off)
++{
++	uint32_t n = __builtin_bswap16(d[1] & 0xffff) + 10, o = d[3] - 0x140000u;
++	if (((d[2] >> 24) & 0x1e) != 0x16 || d[3] < 0x140000u || o >= DSP_SIZE || n > DSP_SIZE - o)
++		return 0;
++	*off = o;
++	return n;
++}
++/* tx: the type-06 payload the kernel copies from the AP data with descriptor d (mdi.c mdi_tx_buffer) */
++static uint32_t tx_payload(const uint32_t d[4], const uint8_t **p)
++{
++	uint32_t off = d[3] + 0x10000000u - DATA_PA, n = __builtin_bswap16(d[1] & 0xffff) + 6;
++	if (d[2] >> 24 != 6 || off >= DATA_SIZE || n > DATA_SIZE - off)
++		return 0;
++	*p = (const uint8_t *)(uintptr_t)(DATA + off);
++	return n;
++}
++
++/* ---- fake devices (E5RT_REC_FAKEDEV=1): deterministic stand-ins for the offline test ---- */
++#define FK_RX_AREA 0x7e000u	/* window offset of the fake DSP's messages (16 x 256 bytes) */
++static struct {
++	uint32_t published, consumed, tx, rx, frames, replies;
++	int frame_ready;
++	uint8_t regs[0x30];	/* SIM controller */
++	struct { uint32_t d[4], n; uint8_t payload[20]; } rxq[16];	/* the fake DSP's answers */
++	unsigned rxq_head, rxq_tail;
++} fk;
++static int fake_file(const char *name, off_t off, void *dst, uint32_t size)
++{
++	char path[512];
++	snprintf(path, sizeof(path), "%s/%s", rr_imgdir, name);
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	ssize_t n = fd < 0 ? -1 : pread(fd, dst, size, off);
++	if (fd >= 0)
++		close(fd);
++	return n == (ssize_t)size ? 0 : -1;
++}
++static void fake_init(void)
++{
++	const uint32_t r4 = 0x0020a102, rc = 0xae59, r10 = 6, r14 = 0x0f0f;	/* the selftest peer's SIM registers */
++	memcpy(fk.regs + 4, &r4, 4);
++	memcpy(fk.regs + 0xc, &rc, 4);
++	memcpy(fk.regs + 0x10, &r10, 4);
++	memcpy(fk.regs + 0x14, &r14, 4);
++}
++static int fake_poll(unsigned site, struct pollfd *fds, nfds_t nfds, int timeout)
++{
++	if (timeout > 0)
++		poll(NULL, 0, timeout);	/* the real clock goes on */
++	for (nfds_t i = 0; i < nfds; i++)
++		fds[i].revents = 0;
++	if (site == RR_S_POLL_SERVE && nfds >= 2 && rr_iters >= 50 && !((rr_iters - 50) % 200) && fk.frames < 12) {
++		fds[1].revents = POLLIN;
++		fk.frame_ready = 1;
++		return 1;
++	}
++	return 0;
++}
++static ssize_t fake_read(unsigned site, void *buf, size_t count)
++{
++	if (site == RR_S_ISI_READ && fk.frame_ready && count >= 16) {
++		static const uint8_t dev[4] = {0, 0, 0, 0x7c}, res[4] = {0x15, 0x0a, 0x31, 0x15};	/* MTC, NET, GPDS; the DSP's MTC */
++		const unsigned k = fk.frames % 4, n = dev[k] ? 16 : 12;	/* to the DSP: >= 15 bytes (mdi.c) */
++		const uint8_t m[16] = {0x15, dev[k], 0x6c, res[k], n - 6, 0, 0, 0xa1, (uint8_t)(fk.frames + 1), 0xf0, 0x12, 0};
++		memcpy(buf, m, n);	/* ISI_VERSION_GET_REQ */
++		fk.frames++;
++		fk.frame_ready = 0;
++		return n;
++	}
++	if (site == RR_S_MDI_READ && fk.rxq_tail != fk.rxq_head && count >= 16) {
++		const typeof(fk.rxq[0]) *e = &fk.rxq[fk.rxq_tail++ % 16];
++		if (e->n)	/* as the kernel: the payload into the window, then the descriptor */
++			memcpy((void *)(uintptr_t)(DSP_BUF + e->d[3] - 0x140000u), e->payload, e->n);
++		memcpy(buf, e->d, 16);
++		return 16;
++	}
++	errno = EAGAIN;
++	return -1;
++}
++/* the fake DSP takes a published type-06 message: an ack (0x19020001 frees the AP buffer) and, for
++ * a version request, a version reply (type 0x16, payload in the window) as in dsp_selftest */
++static ssize_t fake_write(unsigned site, const void *buf, size_t count)
++{
++	uint32_t d[4], n;
++	const uint8_t *p;
++	if (site != RR_S_MDI_WRITE || count != 16)
++		return count;
++	fk.published++;
++	memcpy(d, buf, 16);
++	if (!(n = tx_payload(d, &p)) || fk.rxq_head - fk.rxq_tail > 14)
++		return count;
++	typeof(fk.rxq[0]) *e = &fk.rxq[fk.rxq_head++ % 16];
++	*e = (typeof(*e)){{d[3], 0, 0x19020001, 0}, 0, {0}};
++	fk.rx++;
++	if (n >= 11 && p[1] == 0x7c && p[9] == 0xf0 && p[10] == 0x12) {
++		uint32_t at = FK_RX_AREA + fk.replies++ % 16 * 256, tag = 0x7cda0000u | (fk.replies & 0xffff);
++		const uint8_t r[20] = {tag >> 24, tag >> 16, tag >> 8, tag, 0x12, 0x6c, 0x7c, p[3], 0, 10, p[7], 0x1e, p[8], 0xf0, 0x13, 18, 2, 0, 0, 0};
++		e = &fk.rxq[fk.rxq_head++ % 16];
++		*e = (typeof(*e)){{tag, 0x1e000a00u | (uint32_t)p[7] << 16, 0x1600f000u | (fk.replies & 0xff), 0x140000u + at}, sizeof(r), {0}};
++		memcpy(e->payload, r, sizeof(r));
++		fk.rx++;
++	}
++	return count;
++}
++static int fake_reg(struct isi_sim_reg *q)
++{
++	if (q->offset >= 0x30 || (q->size != 1 && q->size != 2 && q->size != 4) || q->offset % q->size ||
++	    (q->offset >= 0x20 && q->offset < 0x24 && q->size != 1)) {
++		errno = EINVAL;
++		return -1;
++	}
++	int fifo = q->offset >= 0x20 && q->offset < 0x28;
++	if (q->write) {
++		if (!fifo)
++			memcpy(fk.regs + q->offset, &q->value, q->size);
++	} else {
++		q->value = 0;
++		if (!fifo)
++			memcpy(&q->value, fk.regs + q->offset, q->size);
++	}
++	return 0;
++}
++static int fake_ioctl(unsigned long request, void *arg)
++{
++	switch (request) {
++	case RR_IOC_STATUS: {	/* the DSP takes every published descriptor at once */
++		struct rr_mdi_status *st = arg;
++		if (fk.published != fk.consumed) {
++			fk.consumed = fk.published;
++			fk.tx++;
++		}
++		*st = (struct rr_mdi_status){2, fk.published & 31, (fk.consumed & 31) << 16 | (fk.rx & 31), fk.rx, fk.tx, 0};
++		return 0;
++	}
++	case RR_IOC_BUFFERS:
++		if (*(uint32_t *)arg == 1)
++			fake_file("low-10000000.bin", 0x140000, (void *)(uintptr_t)DSP_BUF, DSP_SIZE);
++		return 0;
++	case RR_IOC_GET:
++	case RR_IOC_PUT:
++	case ISI_SIM_IRQ:
++		return 0;
++	case ISI_SIM_REG:
++		return fake_reg(arg);
++	case ISI_SIM_PMIC: {
++		struct isi_sim_pmic *p = arg;
++		if (!p->write)	/* the selftest peer's values: Gazoo mask 2.03, SIM supply 1.1c-1.1e */
++			p->value = p->device == 2 && p->reg == 3 ? 0x45fd : p->device == 1 && p->reg == 0x1c ? 0x488 :
++				   p->device == 1 && (p->reg == 0x1d || p->reg == 0x1e) ? 2 : 0;
++		return 0;
++	}
++	case ISI_SIM_ADC: {
++		struct isi_sim_adc *a = arg;
++		if (a->channel >= 19) {	/* the version probe of isi_sim_open */
++			errno = EINVAL;
++			return -1;
++		}
++		a->value = 600 + a->channel;
++		return 0;
++	}
++	}
++	errno = ENOTTY;
++	return -1;
++}
++
++/* ---- recording: main thread -> ring -> writer thread -> file ---- */
++static uint8_t rr_ring[RR_RING];
++static _Atomic uint32_t rr_head, rr_tail;
++static _Atomic int rr_owner;	/* the file: 0 free, 1 writer thread, 2 the final flush */
++static _Atomic int rr_stopping;
++static volatile sig_atomic_t rr_on;	/* recording, not ended or failed */
++static volatile sig_atomic_t rr_write_failed;	/* the writer thread gave up: nothing more reaches the file */
++static int rr_fd = -1;
++static pid_t rr_pid;	/* record and replay: the runtime, not an E5RT_HS_TRACE snapshot child */
++static uint64_t rr_records, rr_same, rr_bytes, rr_stalls, rr_stall_ms, rr_t0;
++static uint32_t rr_ring_peak, rr_ring_peak_w;	/* main thread when it looks at tail, writer per drain */
++static uint64_t rr_last[RR_SITES][RR_FIELDS];	/* the last full record per site, for SAME */
++static uint8_t rr_last_kind[RR_SITES];
++static pthread_t rr_thread;
++static char rr_thread_stack[65536] __attribute__((aligned(16)));	/* no mmap(NULL): fixed VAs (meas_tap.c) */
++
++static void rr_msg(const char *a, const char *b, int err)	/* async-signal-safe enough: failure() does the same */
++{
++	char text[300];
++	int n = snprintf(text, sizeof(text), "e72rr: %s%s%s%s\n", a, b ? b : "", err ? ": " : "", err ? strerror(err) : "");
++	if (n > 0)
++		write(2, text, n < (int)sizeof(text) ? n : (int)sizeof(text) - 1);
++}
++static void rr_fail(const char *what, int err)
++{
++	if (!rr_on)
++		return;
++	rr_on = 0;
++	rr_msg("recording stopped (the runtime goes on): ", what, err);
++}
++static void rr_copy(uint32_t at, const void *p, uint32_t n)
++{
++	const uint8_t *b = p;
++	uint32_t o = at & (RR_RING - 1);
++	if (n <= 16 && n <= RR_RING - o) {	/* the common record: a few bytes, no call */
++		uint8_t *d = rr_ring + o;
++		for (uint32_t i = 0; i < n; i++)
++			d[i] = b[i];
++	} else if (n <= RR_RING - o)
++		memcpy(rr_ring + o, b, n);
++	else {
++		memcpy(rr_ring + o, b, RR_RING - o);
++		memcpy(rr_ring, b + (RR_RING - o), n - (RR_RING - o));
++	}
++}
++/* main thread: one record (head + payload), published at once, so a run that ends inside the
++ * append (a signal) leaves it out of the file. Ring full: wait for the writer, never drop; a card
++ * that keeps it full for 1 s ends the recording there (the runtime's alarm(2) would end the run,
++ * and a gap would make the rest unusable): the file keeps every record up to that point, no END. */
++static uint32_t rr_room;	/* free ring bytes as of the last look at rr_tail */
++static void rec_put(const uint8_t *b, uint32_t n, const void *payload, uint32_t pn)
++{
++	uint32_t h = atomic_load_explicit(&rr_head, memory_order_relaxed), need = n + pn, used;
++	if (need > rr_room) {
++		if (need > RR_RING) {
++			rr_fail("a record larger than the ring", 0);
++			return;
++		}
++		for (int waited = 0; (used = h - atomic_load_explicit(&rr_tail, memory_order_acquire)) + need > RR_RING; waited++) {
++			if (!rr_on)
++				return;
++			if (!waited)
++				rr_stalls++;
++			if (waited >= 1000) {
++				rr_fail("the card kept the ring full for 1 s, the file ends here", 0);
++				return;
++			}
++			rr_stall_ms++;
++			struct timespec d = {0, 1000000};
++			nanosleep(&d, NULL);
++		}
++		if (used + need > rr_ring_peak)
++			rr_ring_peak = used + need;
++		rr_room = RR_RING - used;
++	}
++	rr_room -= need;
++	rr_copy(h, b, n);
++	if (pn)
++		rr_copy(h + n, payload, pn);
++	atomic_store_explicit(&rr_head, h + need, memory_order_release);
++	rr_records++;
++	rr_bytes += need;
++}
++/* f: the kind's fields */
++static void rec(unsigned kind, unsigned site, const uint64_t *f, const void *payload)
++{
++	if (!rr_on)
++		return;
++	unsigned nf = rr_kinds[kind].fields, n = 2, i = 0;
++	uint32_t pn = rr_kinds[kind].payload ? (uint32_t)f[nf - 1] : 0;
++	uint8_t b[2 + RR_FIELDS * 10];
++	b[0] = kind;
++	b[1] = site;
++	if (!pn && kind < RR_ITER && rr_last_kind[site] == kind) {	/* idle iterations: mostly repeats */
++		while (i < nf && rr_last[site][i] == f[i])
++			i++;
++		if (i == nf) {
++			b[0] |= RR_SAME;
++			rr_same++;
++			rec_put(b, 2, NULL, 0);
++			return;
++		}
++	}
++	for (i = 0; i < nf; i++)
++		n += put_varint(b + n, f[i]);
++	rr_last_kind[site] = pn ? 0 : kind;
++	for (i = 0; !pn && i < nf; i++)
++		rr_last[site][i] = f[i];
++	rec_put(b, n, payload, pn);
++}
++static void rec_clk(unsigned site, uint64_t us)
++{
++	const uint64_t f[1] = {zz((int64_t)(us - rr_clk_prev))};
++	rr_clk_prev = us;
++	rec(RR_CLK, site, f, NULL);
++}
++static int rr_write_all(const void *p, uint32_t n)
++{
++	const uint8_t *c = p;
++	while (n) {
++		ssize_t w = write(rr_fd, c, n);
++		if (w > 0) {
++			c += w;
++			n -= w;
++		} else if (w < 0 && errno == EINTR)
++			continue;
++		else
++			return w < 0 ? errno : EIO;
++	}
++	return 0;
++}
++/* the caller owns the file. At most RR_CHUNK per write(), the tail advanced after each: a card that
++ * stalled and then takes the backlog quickly frees ring space for the main thread as it goes (one
++ * write of the whole backlog, up to the 4 MB ring, would keep the ring full until its end) */
++#define RR_CHUNK (64u << 10)
++static int rr_drain(void)
++{
++	uint32_t t = atomic_load_explicit(&rr_tail, memory_order_relaxed), h = atomic_load_explicit(&rr_head, memory_order_acquire);
++	if (h - t > rr_ring_peak_w)
++		rr_ring_peak_w = h - t;
++	while (t != h) {
++		uint32_t o = t & (RR_RING - 1), n = h - t;
++		if (n > RR_RING - o)
++			n = RR_RING - o;
++		if (n > RR_CHUNK)
++			n = RR_CHUNK;
++		int err = rr_write_all(rr_ring + o, n);
++		if (err)
++			return err;
++		t += n;
++		atomic_store_explicit(&rr_tail, t, memory_order_release);
++	}
++	return 0;
++}
++static void *rr_writer(void *arg)
++{
++	(void)arg;
++	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);	/* below the runtime (nice -10) */
++	uint64_t synced = mono_ns();
++	int dirty = 0;
++	while (!atomic_load(&rr_stopping)) {
++		if (atomic_load_explicit(&rr_tail, memory_order_relaxed) != atomic_load_explicit(&rr_head, memory_order_acquire)) {
++			int free_ = 0;
++			if (!atomic_compare_exchange_strong(&rr_owner, &free_, 1))
++				break;	/* the final flush took over */
++			int err = rr_drain();
++			if (err)	/* before the file is free: the final flush must not write the same bytes again */
++				rr_write_failed = 1;
++			atomic_store(&rr_owner, 0);
++			if (err) {
++				rr_fail("writing the recording", err);
++				break;
++			}
++			dirty = 1;
++		}
++		uint64_t now = mono_ns();
++		if (dirty && now - synced >= 1000000000u) {	/* a stall that ends in a reboot keeps all but ~1 s */
++			fdatasync(rr_fd);
++			synced = now;
++			dirty = 0;
++		}
++		struct timespec d = {0, 50 * 1000 * 1000};
++		nanosleep(&d, NULL);
++	}
++	return NULL;
++}
++
++/* ---- header (record writes it, replay parses it) ---- */
++static uint8_t rr_hdr[1 << 16];
++static uint32_t rr_hdr_n;
++static int rr_hdr_full;
++static void h_put(const void *p, uint32_t n)
++{
++	if (rr_hdr_n + n > sizeof(rr_hdr)) {
++		rr_hdr_full = 1;
++		return;
++	}
++	memcpy(rr_hdr + rr_hdr_n, p, n);
++	rr_hdr_n += n;
++}
++static void h_u16(uint32_t v) { uint16_t x = (uint16_t)v; h_put(&x, 2); }
++static void h_u32(uint32_t v) { h_put(&v, 4); }
++static void h_u64(uint64_t v) { h_put(&v, 8); }
++static void h_str(const char *s, size_t n) { h_u16(n > 65535 ? 65535 : n); h_put(s, n > 65535 ? 65535 : n); }
++
++static void rr_atexit(void) { e72rr_end(RR_END_EXIT, -1); }
++/* the replay's observers are never recorded: they belong to the replay (e72rr.h OBSERVERS) */
++static const char *const rr_observers[] = {"E5RT_WATCH", "E5RT_REPLAY_DUMP", "E5RT_REPLAY_BREAK"};
++static int rr_observer(const char *e)	/* e: "NAME=value" */
++{
++	for (unsigned i = 0; i < sizeof(rr_observers) / sizeof(rr_observers[0]); i++) {
++		size_t n = strlen(rr_observers[i]);
++		if (!strncmp(e, rr_observers[i], n) && e[n] == '=')
++			return 1;
++	}
++	return 0;
++}
++
++static int rr_start(int argc, char **argv, const char *path)
++{
++	extern char __executable_start[], etext[];
++	extern uintptr_t __stack_chk_guard;
++	if (argc < 4 || strcmp(argv[2], "--mdi")) {
++		fprintf(stderr, "E5RT_REC: only the live mode (--mdi ...) is recorded\n");
++		return 2;
++	}
++	if (getenv("E5RT_DSP_DIRECT")) {
++		fprintf(stderr, "E5RT_REC: refused with E5RT_DSP_DIRECT (the DSP writes the mapped window behind the recorder)\n");
++		return 2;
++	}
++	rr_fake = getenv("E5RT_REC_FAKEDEV") && !strcmp(getenv("E5RT_REC_FAKEDEV"), "1");
++	rr_imgdir = argv[1];
++	struct timespec real;
++	clock_gettime(CLOCK_REALTIME, &real);
++	rr_t0 = mono_ns();
++	h_put("E72RR1", 6);
++	h_u16(RR_VERSION);
++	h_u32(0);	/* header size, below */
++	h_u32(rr_fake);
++	h_u32(e72rr_crc32(0, __executable_start, etext - __executable_start));
++	h_u32(etext - __executable_start);
++	h_u32(__stack_chk_guard);
++	h_u32(RR_CKPT_EVERY);
++	h_u64(rr_t0);
++	h_u64((uint64_t)real.tv_sec * 1000000000u + real.tv_nsec);
++	h_u32(RR_RING);
++	h_u32(0);
++	h_u16(argc);
++	for (int i = 0; i < argc; i++)
++		h_str(argv[i], strlen(argv[i]));
++	unsigned n = 0;
++	for (char **e = environ; *e; e++)
++		n += !strncmp(*e, "E5RT_", 5) && !rr_observer(*e);
++	h_u16(n);
++	for (char **e = environ; *e; e++)
++		if (!strncmp(*e, "E5RT_", 5) && !rr_observer(*e))
++			h_str(*e, strlen(*e));
++	uint32_t size[5], crc[5];
++	int have[5];
++	n = 0;
++	for (unsigned i = 0; i < 5; i++)
++		n += have[i] = !file_crc(rr_imgdir, rr_images[i], &size[i], &crc[i]);
++	h_u16(n);
++	for (unsigned i = 0; i < 5; i++)
++		if (have[i]) {
++			h_str(rr_images[i], strlen(rr_images[i]));
++			h_u32(size[i]);
++			h_u32(crc[i]);
++		}
++	char text[1024];
++	uint32_t tn = read_small("/proc/cpu/alignment", text, sizeof(text));
++	h_str(text, tn);
++	struct utsname u;
++	tn = uname(&u) ? 0 : snprintf(text, sizeof(text), "%s %s %s %s", u.sysname, u.release, u.version, u.machine);
++	h_str(text, tn < sizeof(text) ? tn : sizeof(text) - 1);
++	memcpy(rr_hdr + 8, &rr_hdr_n, 4);
++	if (rr_fake)
++		fake_init();
++	int err = rr_hdr_full ? E2BIG : 0;
++	if (!err && (rr_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_LARGEFILE, 0600)) < 0)
++		err = errno;
++	if (!err)
++		err = rr_write_all(rr_hdr, rr_hdr_n);
++	if (!err) {
++		pthread_attr_t a;
++		sigset_t all, old;
++		sigfillset(&all);
++		pthread_attr_init(&a);
++		pthread_attr_setstack(&a, rr_thread_stack, sizeof(rr_thread_stack));
++		pthread_sigmask(SIG_BLOCK, &all, &old);	/* the writer takes no signal: SIGTERM/SIGALRM/SIGSEGV stay on the main thread */
++		err = pthread_create(&rr_thread, &a, rr_writer, NULL);
++		pthread_sigmask(SIG_SETMASK, &old, NULL);
++		pthread_attr_destroy(&a);
++	}
++	if (err) {
++		rr_msg("E5RT_REC=", path, err);
++		if (rr_fd >= 0)
++			close(rr_fd);
++		rr_fd = -1;
++		if (rr_fake)
++			return 2;
++		rr_msg("not recording, the runtime starts anyway", NULL, 0);
++		return 0;
++	}
++	rr_pid = getpid();
++	rr_on = 1;
++	e72rr_mode = E72RR_RECORD;
++	atexit(rr_atexit);
++	fprintf(stderr, "e72rr: recording to %s%s\n", path,
++		rr_fake ? " with fake devices (E5RT_REC_FAKEDEV=1: an offline test, no phone I/O)" : "");
++	return 0;
++}
++
++/* ---- replay ---- */
++struct rp_rec {
++	uint64_t index, offset, iter, value;	/* value: CLK in us */
++	uint64_t f[RR_FIELDS];
++	struct rr_mdi_status st;		/* MDI_STATUS: the struct after this record */
++	uint32_t n;				/* payload bytes */
++	uint8_t kind, site, same;
++};
++static int rp_fd = -1, rp_continue, rp_have;
++static uint8_t rp_buf[1 << 16];
++static uint32_t rp_pos, rp_len, rp_left;	/* rp_left: payload bytes of the taken record not read yet */
++static uint64_t rp_base, rp_taken, rp_divergences, rp_first_clk;
++static struct rp_rec rp_cur, rp_hist[16];
++static uint64_t rp_last[RR_SITES][RR_FIELDS];
++static uint8_t rp_last_kind[RR_SITES];
++static const char *rp_path;
++/* the replay watchdog (E5RT_REPLAY_WATCHDOG seconds, 0 = off): armed where the runtime arms its
++ * alarm, re-armed while records are taken; rp_wd_fired: it ended the run (no input for that long) */
++static unsigned rp_wd = 60;
++static uint64_t rp_wd_taken;
++static volatile sig_atomic_t rp_wd_fired;
++
++/* the replay's reports: formatted into a static buffer, one write() each (little stack: they come
++ * from hooks, the DSP_GET veneer's 8 KB stack and the end stack; the replay is single-threaded).
++ * Payload bytes, and checksums of them, are never printed: the frames carry SIM and user data. */
++static char rp_text[8192];
++__attribute__((format(printf, 1, 2))) static void rp_print(const char *fmt, ...)
++{
++	va_list a;
++	va_start(a, fmt);
++	int n = vsnprintf(rp_text, sizeof(rp_text), fmt, a);
++	va_end(a);
++	if (n > 0)
++		write(2, rp_text, n < (int)sizeof(rp_text) ? n : (int)sizeof(rp_text) - 1);
++}
++
++static int rp_fill(void)
++{
++	if (rp_pos < rp_len)
++		return 1;
++	rp_base += rp_len;
++	rp_pos = rp_len = 0;
++	ssize_t n;
++	do
++		n = read(rp_fd, rp_buf, sizeof(rp_buf));
++	while (n < 0 && errno == EINTR);
++	if (n <= 0)
++		return 0;
++	rp_len = n;
++	return 1;
++}
++static int rp_getc(void) { return rp_fill() ? rp_buf[rp_pos++] : -1; }
++static int rp_bytes(void *dst, uint32_t n)	/* dst NULL: skip */
++{
++	while (n) {
++		if (!rp_fill())
++			return 0;
++		uint32_t k = rp_len - rp_pos < n ? rp_len - rp_pos : n;
++		if (dst) {
++			memcpy(dst, rp_buf + rp_pos, k);
++			dst = (uint8_t *)dst + k;
++		}
++		rp_pos += k;
++		n -= k;
++	}
++	return 1;
++}
++/* 1 a value, 0 end of file, -1 corrupt */
++static int rp_varint(uint64_t *v)
++{
++	uint64_t x = 0;
++	for (unsigned s = 0; s < 64; s += 7) {
++		int c = rp_getc();
++		if (c < 0)
++			return 0;
++		x |= (uint64_t)(c & 0x7f) << s;
++		if (!(c & 0x80)) {
++			*v = x;
++			return 1;
++		}
++	}
++	return -1;
++}
++/* 1 a record (fields, payload left in the stream), 0 the end of the file (a record cut short
++ * counts as the end), -1 corrupt. Also the state carried from record to record (CLK, STATUS). */
++static int rp_decode(struct rp_rec *r)
++{
++	uint64_t offset = rp_base + rp_pos;
++	int k = rp_getc(), s = k < 0 ? -1 : rp_getc();
++	if (s < 0)
++		return 0;
++	memset(r, 0, sizeof(*r));
++	r->offset = offset;
++	r->kind = k & ~RR_SAME;
++	r->same = !!(k & RR_SAME);
++	r->site = s;
++	if (!r->kind || r->kind >= RR_KINDS || !s || s >= RR_SITES)
++		return -1;
++	unsigned nf = rr_kinds[r->kind].fields;
++	if (r->same) {
++		if (rp_last_kind[s] != r->kind)
++			return -1;
++		memcpy(r->f, rp_last[s], sizeof(r->f));
++	} else {
++		for (unsigned i = 0; i < nf; i++) {
++			int x = rp_varint(&r->f[i]);
++			if (x <= 0)
++				return x;
++		}
++		if (rr_kinds[r->kind].payload) {
++			if (r->f[nf - 1] > RR_PAYLOAD_MAX)
++				return -1;
++			r->n = (uint32_t)r->f[nf - 1];
++		}
++		rp_last_kind[s] = r->n ? 0 : r->kind;
++		if (!r->n)
++			memcpy(rp_last[s], r->f, sizeof(r->f));
++	}
++	if (r->kind == RR_CLK) {	/* the virtual time moves when the record is taken (rp_consume) */
++		rr_clk_prev += (uint64_t)unzz(r->f[0]);
++		r->value = rr_clk_prev;
++	}
++	if (r->kind == RR_MDI_STATUS && !r->f[0]) {
++		uint32_t *p = &rr_st.version;
++		for (unsigned i = 0; i < 6; i++)
++			p[i] += (uint32_t)unzz(r->f[2 + i]);
++	}
++	if (r->kind == RR_MDI_STATUS)
++		r->st = rr_st;
++	return 1;
++}
++static void rp_describe(const struct rp_rec *r, char *s, size_t size)
++{
++	const uint64_t *f = r->f;
++	static const char *const cmd[4] = {"REG", "PMIC", "IRQ", "ADC"};
++	const char *kind = r->kind < RR_KINDS && rr_kinds[r->kind].name ? rr_kinds[r->kind].name : "?";
++	int n = snprintf(s, size, "%s %u/%s", kind, r->site, r->site < RR_SITES && rr_site_name[r->site] ? rr_site_name[r->site] : "?");
++	int64_t ret = 0;
++	int has_ret = 1;
++#define ADD(...) do { if (n >= 0 && (size_t)n < size) n += snprintf(s + n, size - n, __VA_ARGS__); } while (0)
++	switch (r->kind) {
++	case RR_CLK:
++		ADD(" %llu.%06llu s", (unsigned long long)(r->value / 1000000), (unsigned long long)(r->value % 1000000));
++		has_ret = 0;
++		break;
++	case RR_POLL:
++		ret = unzz(f[1]);
++		ADD(" nfds %llu ret %lld revents %llx %llx %llx", (unsigned long long)f[0], (long long)ret,
++		    (unsigned long long)f[3], (unsigned long long)f[4], (unsigned long long)f[5]);
++		break;
++	case RR_MDI_STATUS:
++		ret = unzz(f[0]);
++		ADD(" ret %lld", (long long)ret);
++		if (!ret)
++			ADD(" version %u ap %08x dsp %08x rx %u tx %u event %u", r->st.version, r->st.ap, r->st.dsp, r->st.rx, r->st.tx, r->st.ev);
++		break;
++	case RR_MDI_READ:
++		ret = unzz(f[0]);
++		ADD(" ret %lld", (long long)ret);
++		if (ret == 16)
++			ADD(" d %08llx %08llx %08llx %08llx payload %u", (unsigned long long)f[2], (unsigned long long)f[3],
++			    (unsigned long long)f[4], (unsigned long long)f[5], r->n);
++		break;
++	case RR_MDI_WRITE:
++		ret = unzz(f[4]);
++		ADD(" d %08llx %08llx %08llx %08llx payload %u ret %lld", (unsigned long long)f[0], (unsigned long long)f[1],
++		    (unsigned long long)f[2], (unsigned long long)f[3], r->n, (long long)ret);
++		break;
++	case RR_MDI_DSP_GET:
++	case RR_POOL2_PREAD:
++		ret = unzz(f[2]);
++		ADD(" offset %05llx size %llu ret %lld", (unsigned long long)f[0], (unsigned long long)f[1], (long long)ret);
++		break;
++	case RR_MDI_DSP_PUT:	/* the CRC of the uplink block is compared, not shown */
++		ret = unzz(f[3]);
++		ADD(" offset %05llx size %llu ret %lld", (unsigned long long)f[0], (unsigned long long)f[1], (long long)ret);
++		break;
++	case RR_MDI_BUFFERS:
++		ret = unzz(f[1]);
++		ADD(" mode %llu ret %lld snapshot %u", (unsigned long long)f[0], (long long)ret, r->n);
++		break;
++	case RR_RAMDRIVES:
++	case RR_ISI_READ:
++		ret = unzz(f[0]);
++		ADD(" ret %lld bytes %u", (long long)ret, r->n);
++		break;
++	case RR_ISI_WRITE:
++		ret = unzz(f[1]);
++		ADD(" size %llu ret %lld", (unsigned long long)f[0], (long long)ret);
++		break;
++	case RR_SIM_READ:
++		ret = unzz(f[0]);
++		ADD(" ret %lld mask %llx", (long long)ret, (unsigned long long)f[2]);
++		break;
++	case RR_SIM_IOCTL:
++		ret = unzz(f[5]);
++		ADD(" %s", f[0] < 4 ? cmd[f[0]] : "?");
++		if (f[0] == 0 && f[1] >= 0x20 && f[1] < 0x28)	/* FIFO data (card bytes: IMSI, RAND) never printed */
++			ADD(" %s %02llx/%llu value (fifo)", f[4] ? "W" : "R", (unsigned long long)f[1], (unsigned long long)f[2]);
++		else if (f[0] == 0)
++			ADD(" %s %02llx/%llu value %08llx", f[4] ? "W" : "R", (unsigned long long)f[1], (unsigned long long)f[2],
++			    (unsigned long long)(f[4] ? f[3] : f[7]));
++		else if (f[0] == 1)
++			ADD(" %s %llu.%02llx value %04llx", f[4] ? "W" : "R", (unsigned long long)f[1], (unsigned long long)f[2],
++			    (unsigned long long)(f[4] ? f[3] : f[7]));
++		else if (f[0] == 2)
++			ADD(" %02llx %s", (unsigned long long)f[1], f[2] ? "on" : "off");
++		else
++			ADD(" channel %llu value %llu", (unsigned long long)f[1], (unsigned long long)f[7]);
++		ADD(" ret %lld", (long long)ret);
++		break;
++	case RR_SIM_MMIO:
++		ret = unzz(f[5]);
++		ADD(" pc %08llx %s %02llx/%llu", (unsigned long long)f[0], f[3] ? "W" : "R", (unsigned long long)f[1], (unsigned long long)f[2]);
++		if (f[1] >= 0x20 && f[1] < 0x28)
++			ADD(" value (fifo)");
++		else
++			ADD(" value %08llx", (unsigned long long)(f[3] ? f[4] : f[7]));
++		ADD(" ret %lld", (long long)ret);
++		break;
++	case RR_OPEN:
++		ret = unzz(f[0]);
++		ADD(" ret %lld", (long long)ret);
++		break;
++	case RR_CKPT:
++		ADD(" crc %08llx", (unsigned long long)f[0]);
++		has_ret = 0;
++		break;
++	case RR_END:
++		ADD(" %s %lld after %llu iterations", f[0] == RR_END_RETURN ? "main returned" : f[0] == RR_END_EXIT ? "exit" :
++		    f[0] == RR_END_SIGNAL ? "signal" : "?", (long long)unzz(f[1]), (unsigned long long)f[2]);
++		has_ret = 0;
++		break;
++	default:
++		has_ret = 0;
++	}
++	if (has_ret && ret < 0) {
++		uint64_t e = r->kind == RR_POLL ? f[2] : r->kind == RR_MDI_STATUS || r->kind == RR_MDI_READ || r->kind == RR_RAMDRIVES ||
++			     r->kind == RR_ISI_READ || r->kind == RR_SIM_READ || r->kind == RR_OPEN ? f[1] :
++			     r->kind == RR_MDI_WRITE ? f[5] : r->kind == RR_MDI_DSP_GET || r->kind == RR_POOL2_PREAD || r->kind == RR_MDI_BUFFERS ? f[3 - (r->kind == RR_MDI_BUFFERS)] :
++			     r->kind == RR_MDI_DSP_PUT ? f[4] : r->kind == RR_ISI_WRITE ? f[2] : f[6];
++		ADD(" (%s)", strerror((int)e));
++	}
++#undef ADD
++}
++static void rp_obs_end(void);
++/* code 0: done, 3: FAILED (a divergence), 2: failed during startup (why says how) */
++static _Noreturn void rp_exit(int code, const char *why)
++{
++	uint64_t span = rr_virtual > rp_first_clk ? rr_virtual - rp_first_clk : 0;
++	if (!code && rp_divergences)
++		code = 3;
++	fflush(stdout);
++	rp_obs_end();
++	rp_print("e72rr: replay %s%s; %llu records, %llu iterations, virtual time %llu.%03llu..%llu.%03llu s (%llu.%03llu s), %llu divergence%s\n",
++		 code == 2 ? "failed " : code ? "FAILED: " : "done: ", why, (unsigned long long)rp_taken, (unsigned long long)rr_iters,
++		 (unsigned long long)(rp_first_clk / 1000000), (unsigned long long)(rp_first_clk / 1000 % 1000),
++		 (unsigned long long)(rr_virtual / 1000000), (unsigned long long)(rr_virtual / 1000 % 1000),
++		 (unsigned long long)(span / 1000000), (unsigned long long)(span / 1000 % 1000),
++		 (unsigned long long)rp_divergences, rp_divergences == 1 ? "" : "s");
++	_exit(code);
++}
++/* the first mismatch, at record index (at: its offset): report and exit 3 (E5RT_REPLAY_CONTINUE=1:
++ * report and go on) */
++static void rp_diverge(const struct rp_rec *at, uint64_t index, const char *what, const char *recorded, const char *replayed)
++{
++	char line[400];
++	fflush(stdout);
++	if (++rp_divergences <= 20) {
++		rp_print("e72rr: DIVERGENCE at record %llu (file offset %#llx), iteration %llu, virtual time %llu.%03llu s: %s\n"
++			 "  recording: %s\n  replay:    %s\n  last records:\n",
++			 (unsigned long long)index, (unsigned long long)at->offset, (unsigned long long)rr_iters,
++			 (unsigned long long)(rr_virtual / 1000000), (unsigned long long)(rr_virtual / 1000 % 1000), what, recorded, replayed);
++		for (uint64_t i = rp_taken > 16 ? rp_taken - 16 : 0; i < rp_taken; i++) {
++			rp_describe(&rp_hist[i % 16], line, sizeof(line));
++			rp_print("    #%llu it %llu: %s\n", (unsigned long long)rp_hist[i % 16].index, (unsigned long long)rp_hist[i % 16].iter, line);
++		}
++	} else if (rp_divergences == 21)
++		rp_print("e72rr: more divergences, not reported one by one\n");
++	if (!rp_continue)
++		rp_exit(3, "divergence");
++}
++static void rp_corrupt(const char *why)
++{
++	rp_continue = 0;
++	rp_diverge(&rp_cur, rp_taken, why, "(no valid record)", "-");
++	rp_exit(3, why);	/* not reached */
++}
++static struct rp_rec *rp_peek(void)
++{
++	if (rp_have)
++		return &rp_cur;
++	if (rp_left && !rp_bytes(NULL, rp_left))
++		return NULL;
++	rp_left = 0;
++	int x = rp_decode(&rp_cur);
++	if (x < 0)
++		rp_corrupt("corrupt record (unknown kind or site, or a bad field)");
++	rp_have = x;
++	return x ? &rp_cur : NULL;
++}
++static void rp_consume(void)
++{
++	if (rp_cur.kind == RR_CLK) {	/* not when the record is only looked at (e72rr_iter, rp_end) */
++		rr_virtual = rp_cur.value;
++		if (!rp_first_clk)
++			rp_first_clk = rr_virtual;
++	}
++	rp_cur.index = rp_taken++;
++	rp_cur.iter = rr_iters;
++	rp_hist[rp_cur.index % 16] = rp_cur;
++	rp_have = 0;
++	rp_left = rp_cur.n;
++}
++/* an end from outside the firmware's path: a stop (SIGTERM ...) or the watchdog (SIGALRM) */
++static int rr_async(uint64_t reason, int64_t d)
++{
++	return (reason == RR_END_SIGNAL && (d == SIGALRM || d == SIGTERM || d == SIGINT || d == SIGHUP || d == SIGQUIT)) ||
++	       (reason == RR_END_EXIT && d == 143);
++}
++static int rp_async_end(const struct rp_rec *r)	/* an END the replay cannot reach by itself */
++{
++	return rr_async(r->f[0], unzz(r->f[1]));
++}
++
++/* ---- the replay's observers: E5RT_WATCH, E5RT_REPLAY_DUMP, E5RT_REPLAY_BREAK (e72rr.h OBSERVERS) ----
++ * A check point (rp_check) comes when the replay takes a record and when a C -> firmware call
++ * returns. The observers only read memory and write stdout and their files: no record, no firmware
++ * memory, no firmware call. They run on rp_obs_stack (a hook stack, the 8 KB DSP_GET stack or the
++ * signal altstack may be the caller's); e72rr_break is called back on the caller's stack. */
++#define RP_WATCHES 16
++#define RP_WATCH_MAX 4096
++#define RP_WHENS 64
++#define RP_SHOW 32		/* bytes per watch line */
++struct rp_when { uint64_t at; int index, done; char text[24]; };	/* at: us, or a record index */
++static struct { uint32_t address, size; int state; } rp_watch[RP_WATCHES];	/* state 0 waits for its mapping, 1 armed, -1 dropped */
++static uint8_t rp_watch_old[RP_WATCHES][RP_WATCH_MAX];
++static unsigned rp_nwatch, rp_watch_checked;
++static struct rp_when rp_dumps[RP_WHENS], rp_breaks[RP_WHENS];
++static unsigned rp_ndump, rp_nbreak;
++static char rp_dump_dir[400];
++static int rp_obs;	/* an observer is set: the check points run */
++static struct { uint32_t start, size; } rp_regions[32];	/* the runtime's fixed mappings (region()) */
++static unsigned rp_nregions;
++static struct { const struct rp_rec *r; uint32_t fn; unsigned breaks; } rp_cp;	/* the check point */
++static uint64_t rp_obs_stack[4096];	/* 32 KB: printf, the dump writes */
++__attribute__((naked)) static void rr_on_stack(int reason, int detail, void (*fn)(int, int), void *top);
++
++void e72rr_region(uint32_t start, uint32_t size)
++{
++	if (e72rr_mode == E72RR_REPLAY && rp_nregions < sizeof(rp_regions) / sizeof(rp_regions[0])) {
++		rp_regions[rp_nregions].start = start;
++		rp_regions[rp_nregions++].size = size;
++	}
++}
++__attribute__((noinline)) void e72rr_break(unsigned int idx, uint64_t vt_us)
++{
++	__asm__ volatile("" : : "r"(idx), "r"(vt_us) : "memory");	/* a call gdb can stop in, never optimised away */
++}
++static int rp_mapped(uint32_t address, uint32_t size)	/* inside the regions (adjacent ones joined) */
++{
++	uint64_t p = address, end = (uint64_t)address + size;
++	while (p < end) {
++		unsigned i = 0;
++		while (i < rp_nregions && !(p >= rp_regions[i].start && p < (uint64_t)rp_regions[i].start + rp_regions[i].size))
++			i++;
++		if (i == rp_nregions)
++			return 0;
++		p = (uint64_t)rp_regions[i].start + rp_regions[i].size;
++	}
++	return 1;
++}
++static int rp_reached(const struct rp_when *w) { return w->index ? rp_taken > w->at : rr_virtual >= w->at; }
++static const char *rp_fw_name(uint32_t fn)	/* the runtime's own entry points */
++{
++	static const struct { uint32_t fn; const char *name; } names[] = {
++		{FW(0xc63c646du, E72_FW_ALLOCATE), "allocate"}, {FW(0xc635b4e3u, E72_FW_SEND), "send"},
++		{FW(0xc63bef51u, E72_FW_RECEIVE), "receive"}, {FW(0xc63c69bfu, E72_FW_RELEASE), "release"},
++		{FW(0xc63bca37u, E72_FW_SCHEDULE), "schedule"}, {FW(0xc63c8f6du, E72_FW_MDI_RX_IRQ), "mdi-rx-irq"},
++		{FW(0xc63c9031u, E72_FW_MDI_TX_IRQ), "mdi-tx-irq"}, {FW(0xc63c8e0du, E72_FW_MDI_EVENT_IRQ), "mdi-event-irq"},
++		{FW(0xc6346c37u, E72_SBIF_API), "sbif-api"}, {FW(0xc63ba68fu, E72_OS_START), "os-start"},
++		{FW(0xc63ba94fu, E72_OS_STOP), "os-stop"},
++	};
++	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
++		if ((names[i].fn | 1) == (fn | 1))
++			return names[i].name;
++	return NULL;
++}
++static void rp_hex(char *out, const uint8_t *b, unsigned n)
++{
++	static const char x[] = "0123456789abcdef";
++	for (unsigned i = 0; i < n; i++) {
++		out[2 * i] = x[b[i] >> 4];
++		out[2 * i + 1] = x[b[i] & 15];
++	}
++	out[2 * n] = 0;
++}
++static void rp_watch_check(const struct rp_rec *r, const char *where, long long idx)
++{
++	for (unsigned i = 0; i < rp_nwatch; i++) {
++		uint8_t *old = rp_watch_old[i];
++		const uint8_t *now = (const uint8_t *)(uintptr_t)rp_watch[i].address;
++		uint32_t size = rp_watch[i].size, first = 0, last = size - 1, shown, more = 0;
++		if (rp_watch[i].state < 0 || (!rp_watch[i].state && !rp_mapped(rp_watch[i].address, size)))
++			continue;
++		if (!rp_watch[i].state) {	/* armed: the snapshot, nothing printed */
++			memcpy(old, now, size);
++			rp_watch[i].state = 1;
++			continue;
++		}
++		if (!memcmp(old, now, size))
++			continue;
++		while (old[first] == now[first])
++			first++;
++		while (old[last] == now[last])
++			last--;
++		shown = last - first + 1 < RP_SHOW ? last - first + 1 : RP_SHOW;
++		for (uint32_t k = first + shown; k <= last; k++)
++			more += old[k] != now[k];
++		char a[2 * RP_SHOW + 1], b[2 * RP_SHOW + 1], tail[80] = "";
++		rp_hex(a, old + first, shown);
++		rp_hex(b, now + first, shown);
++		if (more)
++			snprintf(tail, sizeof(tail), " (+%u more bytes changed, the last at +%x)", more, last);
++		printf("watch %llu.%06llu it %llu #%lld %s %08x+%x: %s -> %s%s\n", (unsigned long long)(rr_virtual / 1000000),
++		       (unsigned long long)(rr_virtual % 1000000), (unsigned long long)rr_iters, idx, where, rp_watch[i].address, first, a, b, tail);
++		memcpy(old + first, now + first, last - first + 1);
++	}
++	if (r && r->kind == RR_ITER && !rp_watch_checked) {	/* the runtime has mapped everything by now */
++		rp_watch_checked = 1;
++		for (unsigned i = 0; i < rp_nwatch; i++) {
++			char t[1024];
++			int n;
++			if (rp_watch[i].state)
++				continue;
++			rp_watch[i].state = -1;
++			n = snprintf(t, sizeof(t), "e72rr: E5RT_WATCH %08x:%u is not inside memory the runtime maps, not watched; mapped:",
++				     rp_watch[i].address, rp_watch[i].size);
++			for (unsigned j = 0; j < rp_nregions && n > 0 && n < (int)sizeof(t) - 20; j++)
++				n += snprintf(t + n, sizeof(t) - n, " %08x+%x", rp_regions[j].start, rp_regions[j].size);
++			if (n < 0)
++				continue;
++			if (n > (int)sizeof(t) - 2)
++				n = sizeof(t) - 2;
++			t[n++] = '\n';
++			write(2, t, n);
++		}
++	}
++}
++static int rp_file(const char *path, const void *p, size_t n)	/* mode 0600 */
++{
++	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), err = fd < 0 ? errno : 0;
++	if (fd >= 0) {
++		if (fchmod(fd, 0600))	/* an existing file keeps its mode through O_TRUNC */
++			err = errno;
++		for (size_t done = 0; !err && done < n;) {
++			ssize_t w = write(fd, (const char *)p + done, n - done);
++			if (w > 0)
++				done += w;
++			else if (w < 0 && errno == EINTR)
++				continue;
++			else
++				err = w < 0 ? errno : EIO;
++		}
++		if (close(fd) && !err)
++			err = errno;
++	}
++	if (err) {
++		char t[600];
++		int k = snprintf(t, sizeof(t), "e72rr: dump %s: %s\n", path, strerror(err));
++		if (k > 0)
++			write(2, t, k < (int)sizeof(t) ? k : (int)sizeof(t) - 1);
++	}
++	return err ? -1 : 0;
++}
++static void rp_dump(const struct rp_when *w, const char *where, long long idx)
++{
++	static const struct { uint32_t start; const char *name; } want[] = {
++		{DATA, "firmware data"}, {DSP_BUF, "DSP window + pool 2"}, {SECURE, "secure pool"},
++		{SRAM, "SRAM, MDI rings"}, {RAMDRIVES, "SBIF RAM drives"},
++	};
++	static char text[2048];
++	char path[512];
++	unsigned long long s = rr_virtual / 1000000, us = rr_virtual % 1000000;
++	int n = snprintf(text, sizeof(text), "when %s\nvirtual time %llu.%06llu s\niteration %llu\nrecord #%lld %s\nrecording %s\n",
++			 w->text, s, us, (unsigned long long)rr_iters, idx, where, rp_path);
++	if (mkdir(rp_dump_dir, 0700) && errno != EEXIST) {
++		char t[600];
++		int k = snprintf(t, sizeof(t), "e72rr: E5RT_REPLAY_DUMP %s: %s\n", rp_dump_dir, strerror(errno));
++		if (k > 0)
++			write(2, t, k < (int)sizeof(t) ? k : (int)sizeof(t) - 1);
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); i++)
++		for (unsigned j = 0; j < rp_nregions; j++)
++			if (rp_regions[j].start == want[i].start) {
++				snprintf(path, sizeof(path), "%s/dump-%s-%08x.bin", rp_dump_dir, w->text, want[i].start);
++				if (!rp_file(path, (const void *)(uintptr_t)want[i].start, rp_regions[j].size) && n > 0 && n < (int)sizeof(text))
++					n += snprintf(text + n, sizeof(text) - n, "region %08x %x dump-%s-%08x.bin %s\n", want[i].start,
++						      rp_regions[j].size, w->text, want[i].start, want[i].name);
++				break;
++			}
++	snprintf(path, sizeof(path), "%s/dump-%s.txt", rp_dump_dir, w->text);
++	if (n > 0)
++		rp_file(path, text, n < (int)sizeof(text) ? (size_t)n : sizeof(text) - 1);
++	printf("dump %s at %llu.%06llu it %llu #%lld %s: %s\n", w->text, s, us, (unsigned long long)rr_iters, idx, where, path);
++}
++static void rp_obs_body(int unused, int unused2)	/* on rp_obs_stack */
++{
++	const struct rp_rec *r = rp_cp.r;
++	long long idx = (long long)rp_taken - 1;	/* the last record taken */
++	char where[64];
++	(void)unused;
++	(void)unused2;
++	if (r)
++		snprintf(where, sizeof(where), "%s %u/%s", rr_kinds[r->kind].name, r->site, rr_site_name[r->site] ? rr_site_name[r->site] : "?");
++	else {
++		const char *name = rp_fw_name(rp_cp.fn);
++		snprintf(where, sizeof(where), "fw %08x%s%s", rp_cp.fn & ~1u, name ? "/" : "", name ? name : "");
++	}
++	rp_watch_check(r, where, idx);
++	for (unsigned i = 0; i < rp_ndump; i++)
++		if (!rp_dumps[i].done && rp_reached(&rp_dumps[i])) {
++			rp_dumps[i].done = 1;
++			rp_dump(&rp_dumps[i], where, idx);
++		}
++	for (unsigned i = 0; i < rp_nbreak; i++)
++		if (!rp_breaks[i].done && rp_reached(&rp_breaks[i])) {
++			rp_breaks[i].done = 1;
++			printf("break #%lld at %llu.%06llu it %llu %s (%s)\n", idx, (unsigned long long)(rr_virtual / 1000000),
++			       (unsigned long long)(rr_virtual % 1000000), (unsigned long long)rr_iters, where, rp_breaks[i].text);
++			rp_cp.breaks++;
++		}
++}
++/* r: the record just taken, or NULL after a call of the firmware function fn */
++static void rp_check(const struct rp_rec *r, uint32_t fn)
++{
++	static volatile sig_atomic_t busy;	/* a check point from a signal handler inside one: skipped */
++	if (busy)
++		return;
++	busy = 1;
++	rp_cp.r = r;
++	rp_cp.fn = fn;
++	rp_cp.breaks = 0;
++	/* the compiler sees no call in rr_on_stack's assembler and would take rp_cp for unchanged */
++	__asm__ volatile("" : : : "memory");
++	rr_on_stack(0, 0, rp_obs_body, rp_obs_stack + sizeof(rp_obs_stack) / sizeof(rp_obs_stack[0]));
++	__asm__ volatile("" : : : "memory");
++	unsigned n = *(volatile unsigned *)&rp_cp.breaks;
++	busy = 0;
++	while (n--)
++		e72rr_break((unsigned)(rp_taken - 1), rr_virtual);
++}
++static void rp_fw_returned(uint32_t fn) { rp_check(NULL, fn); }
++static void rp_obs_end(void)	/* the replay ends: the times and records it never reached */
++{
++	for (unsigned i = 0; i < rp_ndump + rp_nbreak; i++) {
++		const struct rp_when *w = i < rp_ndump ? &rp_dumps[i] : &rp_breaks[i - rp_ndump];
++		char t[120];
++		int k = w->done ? 0 : snprintf(t, sizeof(t), "e72rr: %s %s not reached\n", i < rp_ndump ? "E5RT_REPLAY_DUMP" : "E5RT_REPLAY_BREAK", w->text);
++		if (k > 0)
++			write(2, t, k < (int)sizeof(t) ? k : (int)sizeof(t) - 1);
++	}
++}
++/* "<seconds>[.<at most 6 digits>]" or "#<record index>" */
++static int rp_when(const char *s, size_t n, struct rp_when *w)
++{
++	uint64_t v = 0, us = 0;
++	size_t i, digits = 0;
++	if (!n || n >= sizeof(w->text))
++		return -1;
++	memcpy(w->text, s, n);
++	w->text[n] = 0;
++	w->index = s[0] == '#';
++	for (i = w->index; i < n && s[i] >= '0' && s[i] <= '9' && digits < 18; i++, digits++)
++		v = v * 10 + (uint64_t)(s[i] - '0');
++	if (!digits || (!w->index && digits > 12))
++		return -1;
++	if (!w->index && i < n && s[i] == '.') {
++		unsigned f = 0;
++		for (i++; i < n && s[i] >= '0' && s[i] <= '9' && f < 6; i++, f++)
++			us = us * 10 + (uint64_t)(s[i] - '0');
++		for (; f < 6; f++)
++			us *= 10;
++	}
++	if (i != n)
++		return -1;
++	w->at = w->index ? v : v * 1000000 + us;
++	return 0;
++}
++static int rp_whens(const char *list, struct rp_when *w, unsigned *count)
++{
++	for (const char *p = list;;) {
++		const char *e = strchr(p, ',');
++		size_t n = e ? (size_t)(e - p) : strlen(p);
++		if (*count >= RP_WHENS || rp_when(p, n, &w[*count]))
++			return -1;
++		++*count;
++		if (!e)
++			return 0;
++		p = e + 1;
++	}
++}
++static int rp_hex32(const char *s, uint32_t *v)	/* 1-8 hex digits, "0x" optional */
++{
++	uint32_t x = 0;
++	unsigned n = 0;
++	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
++		s += 2;
++	for (; *s; s++, n++) {
++		int d = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 : *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : -1;
++		if (d < 0 || n >= 8)
++			return -1;
++		x = x << 4 | (uint32_t)d;
++	}
++	*v = x;
++	return n ? 0 : -1;
++}
++static int rp_watches(const char *list)
++{
++	for (const char *p = list;;) {
++		const char *e = strchr(p, ',');
++		size_t n = e ? (size_t)(e - p) : strlen(p);
++		char item[48], *c, *len;
++		uint32_t a, size = 0;
++		unsigned digits = 0;
++		if (!n || n >= sizeof(item) || rp_nwatch >= RP_WATCHES)
++			return -1;
++		memcpy(item, p, n);
++		item[n] = 0;
++		if (!(c = strchr(item, ':')))
++			return -1;
++		*c = 0;
++		len = c + 1;
++		if (len[0] == '0' && (len[1] == 'x' || len[1] == 'X')) {
++			if (rp_hex32(len, &size))
++				return -1;
++		} else
++			for (; *len; len++, digits++)
++				if (*len < '0' || *len > '9' || digits >= 5)
++					return -1;
++				else
++					size = size * 10 + (uint32_t)(*len - '0');
++		if (rp_hex32(item, &a) || !size || size > RP_WATCH_MAX || (uint64_t)a + size > 0x100000000ull)
++			return -1;
++		rp_watch[rp_nwatch].address = a;
++		rp_watch[rp_nwatch++].size = size;
++		if (!e)
++			return 0;
++		p = e + 1;
++	}
++}
++static int rp_obs_init(void)	/* replay start: the observers' settings */
++{
++	const char *w = getenv("E5RT_WATCH"), *d = getenv("E5RT_REPLAY_DUMP"), *b = getenv("E5RT_REPLAY_BREAK");
++	static const char when[] = "<when> = seconds (at most 6 decimals) or #<record>";
++	if (w && *w && rp_watches(w)) {
++		fprintf(stderr, "e72rr: E5RT_WATCH=%s: expected <hex address>:<length>[,...], length 1..%u (decimal or 0x-hex), "
++			"at most %u ranges\n", w, RP_WATCH_MAX, RP_WATCHES);
++		return -1;
++	}
++	if (d && *d) {
++		const char *c = strrchr(d, ':');
++		size_t n = c ? (size_t)(c - d) : 0;
++		if (!n || n >= sizeof(rp_dump_dir) || rp_whens(c + 1, rp_dumps, &rp_ndump)) {
++			fprintf(stderr, "e72rr: E5RT_REPLAY_DUMP=%s: expected <dir>:<when>[,<when>...], %s, at most %u\n", d, when, RP_WHENS);
++			return -1;
++		}
++		memcpy(rp_dump_dir, d, n);
++		rp_dump_dir[n] = 0;
++	}
++	if (b && *b && rp_whens(b, rp_breaks, &rp_nbreak)) {
++		fprintf(stderr, "e72rr: E5RT_REPLAY_BREAK=%s: expected <when>[,<when>...], %s, at most %u\n", b, when, RP_WHENS);
++		return -1;
++	}
++	rp_obs = rp_nwatch || rp_ndump || rp_nbreak;
++	if (rp_obs)
++		fw_entry_observer = rp_fw_returned;
++	return 0;
++}
++static void rp_obs_ignored(void)	/* any run but a replay */
++{
++	char t[200] = "e72rr:";
++	int any = 0;
++	for (unsigned i = 0; i < sizeof(rr_observers) / sizeof(rr_observers[0]); i++)
++		if (getenv(rr_observers[i])) {
++			strcat(t, " ");
++			strcat(t, rr_observers[i]);
++			any = 1;
++		}
++	if (any)
++		fprintf(stderr, "%s ignored outside --replay\n", t);
++}
++/* the next record, which must be (kind, site) */
++static struct rp_rec *rp_take(unsigned kind, unsigned site)
++{
++	char e[300], g[120];
++	struct rp_rec *r = rp_peek();
++	if (!r)
++		rp_exit(0, "end of the recording");
++	if (r->kind != kind || r->site != site) {
++		rp_describe(r, e, sizeof(e));
++		snprintf(g, sizeof(g), "%s %u/%s", rr_kinds[kind].name, site, rr_site_name[site] ? rr_site_name[site] : "?");
++		if (r->kind == RR_END) {
++			if (rp_async_end(r)) {
++				char why[400];
++				snprintf(why, sizeof(why), "the recording ends here: %s", e);
++				rp_exit(0, why);
++			}
++			rp_continue = 0;
++			rp_diverge(r, rp_taken, "the recorded run ended here, the replay goes on", e, g);
++		}
++		rp_diverge(r, rp_taken, "the next record is not what the replay asks for", e, g);
++		for (uint64_t skipped = 0; r->kind != kind || r->site != site; skipped++) {	/* E5RT_REPLAY_CONTINUE: resync */
++			rp_consume();
++			if (!(r = rp_peek()) || r->kind == RR_END || skipped > 1000000)
++				rp_exit(3, "no record to resynchronise on");
++		}
++		rp_print("e72rr: resynchronised at record %llu\n", (unsigned long long)rp_taken);
++	}
++	rp_consume();
++	if (rp_obs)	/* a check point of the observers, before the caller applies the record */
++		rp_check(&rp_hist[(rp_taken - 1) % 16], 0);
++	return &rp_hist[(rp_taken - 1) % 16];
++}
++/* the taken record's payload into dst (at most max bytes, the rest skipped) */
++static void rp_payload(void *dst, uint32_t max)
++{
++	uint32_t n = rp_left < max ? rp_left : max;
++	if (!rp_bytes(dst, n) || !rp_bytes(NULL, rp_left - n))
++		rp_exit(0, "end of the recording (inside a record)");
++	rp_left = 0;
++}
++/* compares the taken record's payload with p[0..n): -1 equal, else the first differing offset */
++static long rp_payload_cmp(const void *p, uint32_t n)
++{
++	const uint8_t *b = p;
++	uint32_t m = rp_left;
++	long diff = -1;
++	for (uint32_t done = 0; done < m;) {
++		uint32_t k = m - done < sizeof(rr_io) ? m - done : sizeof(rr_io);
++		if (!rp_bytes(rr_io, k))
++			rp_exit(0, "end of the recording (inside a record)");
++		for (uint32_t j = 0; diff < 0 && j < k && done + j < n; j++)
++			if (rr_io[j] != b[done + j])
++				diff = done + j;
++		done += k;
++	}
++	if (diff < 0 && n != m)
++		diff = n < m ? n : m;
++	rp_left = 0;
++	return diff;
++}
++static int64_t rp_ret(uint64_t zret, uint64_t err)
++{
++	int64_t ret = unzz(zret);
++	if (ret < 0)
++		errno = (int)err;
++	return ret;
++}
++/* request mismatch: the recorded record against what the replay does (same kind and site) */
++static void rp_request(const struct rp_rec *r, const uint64_t *got, uint32_t got_n, const char *what)
++{
++	char e[300], g[300];
++	struct rp_rec x = *r;
++	rp_describe(r, e, sizeof(e));
++	memcpy(x.f, got, sizeof(x.f));
++	x.n = got_n;
++	rp_describe(&x, g, sizeof(g));
++	rp_diverge(r, r->index, what, e, g);
++}
++
++/* header parsing */
++static const uint8_t *hp;
++static uint32_t hleft;
++static int hbad;
++static const void *g_take(uint32_t n)
++{
++	if (hbad || n > hleft) {
++		hbad = 1;
++		return NULL;
++	}
++	const void *p = hp;
++	hp += n;
++	hleft -= n;
++	return p;
++}
++static uint32_t g_u16(void) { uint16_t v = 0; const void *p = g_take(2); if (p) memcpy(&v, p, 2); return v; }
++static uint32_t g_u32(void) { uint32_t v = 0; const void *p = g_take(4); if (p) memcpy(&v, p, 4); return v; }
++static uint64_t g_u64(void) { uint64_t v = 0; const void *p = g_take(8); if (p) memcpy(&v, p, 8); return v; }
++static char *g_str(void)
++{
++	uint32_t n = g_u16();
++	const char *p = g_take(n);
++	char *s = malloc(n + 1);
++	if (!s)
++		abort();
++	if (p)
++		memcpy(s, p, n);
++	s[p ? n : 0] = 0;
++	return s;
++}
++static char **rp_env;
++static unsigned rp_envn;
++static const char *rp_env_get(const char *name)
++{
++	size_t l = strlen(name);
++	for (unsigned i = 0; i < rp_envn; i++)
++		if (!strncmp(rp_env[i], name, l) && rp_env[i][l] == '=')
++			return rp_env[i] + l + 1;
++	return NULL;
++}
++/* the recorded value, or absent, also in the replay */
++static void rp_apply(const char *name, char *note, size_t size)
++{
++	const char *v = rp_env_get(name), *cur = getenv(name);
++	size_t n = strlen(note);
++	if (v && (!cur || strcmp(cur, v))) {
++		setenv(name, v, 1);
++		snprintf(note + n, size - n, " %s=%s", name, v);
++	} else if (!v && cur) {
++		unsetenv(name);
++		snprintf(note + n, size - n, " -%s", name);
++	}
++}
++
++static int rp_init(int *argcp, char ***argvp)
++{
++	extern char __executable_start[], etext[];
++	char **argv = *argvp, note[1024] = "", obs[512] = "";
++	const char *imgdir = argv[1];
++	rp_path = argv[3];
++	if (getenv("E5RT_REC")) {
++		fprintf(stderr, "e72rr: E5RT_REC and --replay exclude each other\n");
++		return 2;
++	}
++	rp_fd = open(rp_path, O_RDONLY | O_CLOEXEC | O_LARGEFILE);
++	if (rp_fd < 0) {
++		perror(rp_path);
++		return 2;
++	}
++	uint8_t fixed[RR_HEADER_FIXED];
++	uint32_t hsize = 0;
++	if (read(rp_fd, fixed, sizeof(fixed)) != sizeof(fixed) || memcmp(fixed, "E72RR1", 6) ||
++	    (memcpy(&hsize, fixed + 8, 4), hsize < sizeof(fixed) || hsize > sizeof(rr_hdr))) {
++		fprintf(stderr, "e72rr: %s: not an e72rt recording\n", rp_path);
++		return 2;
++	}
++	uint16_t version;
++	memcpy(&version, fixed + 6, 2);
++	if (version != RR_VERSION) {
++		fprintf(stderr, "e72rr: %s: format version %u, this binary reads %u\n", rp_path, version, RR_VERSION);
++		return 2;
++	}
++	if (pread(rp_fd, rr_hdr, hsize, 0) != (ssize_t)hsize) {
++		fprintf(stderr, "e72rr: %s: short header\n", rp_path);
++		return 2;
++	}
++	hp = rr_hdr + 12;
++	hleft = hsize - 12;
++	uint32_t flags = g_u32(), text_crc = g_u32(), text_size = g_u32(), guard = g_u32();
++	g_u32();	/* checkpoint interval: this binary's own */
++	g_u64();
++	uint64_t real = g_u64();
++	g_u32();
++	g_u32();
++	int argc = g_u16();
++	char **av = calloc(argc + 1, sizeof(*av));
++	if (!av)
++		abort();
++	for (int i = 0; i < argc; i++)
++		av[i] = g_str();
++	rp_envn = g_u16();
++	rp_env = calloc(rp_envn + 1, sizeof(*rp_env));
++	if (!rp_env)
++		abort();
++	for (unsigned i = 0; i < rp_envn; i++)
++		rp_env[i] = g_str();
++	unsigned nimg = g_u16(), bad = 0;
++	for (unsigned i = 0; i < nimg && !hbad; i++) {
++		char *name = g_str();
++		uint32_t size = g_u32(), crc = g_u32(), s2 = 0, c2 = 0;
++		if (strchr(name, '/') || file_crc(imgdir, name, &s2, &c2) || s2 != size || c2 != crc) {
++			fprintf(stderr, "e72rr: image %s/%s is not the recorded one (%u bytes, crc %08x)\n", imgdir, name, size, crc);
++			bad++;
++		}
++		free(name);
++	}
++	free(g_str());	/* /proc/cpu/alignment at the start */
++	char *uts = g_str();
++	if (hbad || argc < 4) {
++		fprintf(stderr, "e72rr: %s: damaged header\n", rp_path);
++		return 2;
++	}
++	if (text_crc != e72rr_crc32(0, __executable_start, etext - __executable_start) || text_size != (uint32_t)(etext - __executable_start)) {
++		fprintf(stderr, "e72rr: %s was recorded by another e72rt build (text crc %08x), refusing\n", rp_path, text_crc);
++		return 2;
++	}
++	if (bad)
++		return 2;
++	if (rp_env_get("E5RT_IMEI_FILE") && !getenv("E5RT_IMEI_FILE")) {
++		fprintf(stderr, "e72rr: the recording ran with E5RT_IMEI_FILE: give the same IMEI file again (it is not in the recording)\n");
++		return 2;
++	}
++	/* the settings that change the firmware path, as recorded */
++	static const char *const applied[] = {"E5RT_SIM_DEVICE", "E5RT_OS_CLOCK", "E5RT_NO_DSP_GET", "E5RT_NO_UL_PUT", "E5RT_MSG_TRACE",
++		"E5RT_SIM_TRACE", "E5RT_HS_TRACE", "E5RT_DSP_GET_TEST", "E5RT_DSP_DIRECT"};	/* never recorded: cleared */
++	for (unsigned i = 0; i < sizeof(applied) / sizeof(applied[0]); i++)
++		rp_apply(applied[i], note, sizeof(note));
++	unsetenv("E5RT_REC_FAKEDEV");
++	if (!rp_env_get("E5RT_IMEI_FILE") && getenv("E5RT_IMEI_FILE")) {
++		unsetenv("E5RT_IMEI_FILE");
++		strncat(note, " -E5RT_IMEI_FILE", sizeof(note) - strlen(note) - 1);
++	}
++	static const char *const paths[] = {"E5RT_POOL_DUMP", "E5RT_MEAS_TAP"};	/* on/off as recorded, output here or nowhere */
++	for (unsigned i = 0; i < 2; i++) {
++		size_t n = strlen(note);
++		if (rp_env_get(paths[i]) && !getenv(paths[i])) {
++			setenv(paths[i], "/dev/null", 1);
++			snprintf(note + n, sizeof(note) - n, " %s=/dev/null", paths[i]);
++		} else if (!rp_env_get(paths[i]) && getenv(paths[i])) {
++			unsetenv(paths[i]);
++			snprintf(note + n, sizeof(note) - n, " -%s", paths[i]);
++		}
++	}
++	static const char *const observers[] = {"E5RT_QUIET", "E5RT_TX_DUMP", "E5RT_RX_DUMP", "E5RT_DUMP_RES", "E5RT_INV_LOG",
++		"E5RT_PERIPH_WATCH", "E5RT_PROBES", "E5RT_OS_TRACE", "E5RT_FIFO", "E5RT_WATCH", "E5RT_REPLAY_DUMP", "E5RT_REPLAY_BREAK"};
++	for (unsigned i = 0; i < sizeof(observers) / sizeof(observers[0]); i++) {
++		const char *v = rp_env_get(observers[i]), *cur = getenv(observers[i]);
++		size_t n = strlen(obs);
++		if ((!v) != (!cur) || (v && strcmp(v, cur)))
++			snprintf(obs + n, sizeof(obs) - n, " %s", observers[i] + 5);
++	}
++	if (rp_obs_init())
++		return 2;
++	e72_pin_stack_guard(guard);	/* glibc's canary as on the phone (fw_entry.h) */
++	free(av[1]);
++	av[1] = strdup(imgdir);
++	free(av[0]);
++	av[0] = strdup(argv[0]);
++	*argcp = argc;
++	*argvp = av;
++	rp_continue = getenv("E5RT_REPLAY_CONTINUE") && !strcmp(getenv("E5RT_REPLAY_CONTINUE"), "1");
++	if (getenv("E5RT_REPLAY_WATCHDOG"))
++		rp_wd = (unsigned)strtoul(getenv("E5RT_REPLAY_WATCHDOG"), NULL, 0);
++	rr_fake = flags & 1;
++	rp_base = hsize;
++	lseek(rp_fd, hsize, SEEK_SET);
++	rr_pid = getpid();
++	e72rr_mode = E72RR_REPLAY;
++	atexit(rr_atexit);
++	time_t t = (time_t)(real / 1000000000u);
++	struct tm tm;
++	char when[32] = "?";
++	if (gmtime_r(&t, &tm))
++		strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S UTC", &tm);
++	fprintf(stderr, "e72rr: replaying %s: recorded %s on %s%s; binary and %u image(s) match\n", rp_path, when, uts,
++		rr_fake ? ", fake devices" : "", nimg);
++	fprintf(stderr, "e72rr: recorded settings applied:%s%s; observers differing:%s\n", *note ? "" : " (none needed)", note, *obs ? obs : " none");
++	if (rp_obs)
++		fprintf(stderr, "e72rr: observers: %u watch range%s, %u dump point%s, %u break point%s\n", rp_nwatch, rp_nwatch == 1 ? "" : "s",
++			rp_ndump, rp_ndump == 1 ? "" : "s", rp_nbreak, rp_nbreak == 1 ? "" : "s");
++	free(uts);
++	return 0;
++}
++/* the replay's run ends (on the end stack, e72rr_end): the same end as recorded? Never returns. */
++static void rp_end(int reason, int detail)
++{
++	char e[300], g[100], why[500];
++	struct rp_rec *r = rp_peek();
++	snprintf(g, sizeof(g), "END %s %d", reason == RR_END_RETURN ? "main returned" : reason == RR_END_EXIT ? "exit" : "signal", detail);
++	if (r && r->kind == RR_END && r->f[0] == (uint64_t)reason && unzz(r->f[1]) == detail) {
++		rp_describe(r, e, sizeof(e));
++		rp_consume();
++		rp_payload(NULL, 0);
++		if (rp_obs)
++			rp_check(&rp_hist[(rp_taken - 1) % 16], 0);
++		snprintf(why, sizeof(why), "reached the recorded end (%s)", e);
++		rp_exit(0, why);
++	}
++	/* the runtime gave up before its first serve/live iteration (main returned: a bad IMEI file, a
++	 * device or setup error; exit(): image() or region() could not load or map), and the recording
++	 * did not end the same way here: the replay's own environment, not a divergence */
++	if (!rr_iters && (reason == RR_END_RETURN || (reason == RR_END_EXIT && detail == -1))) {
++		if (reason == RR_END_RETURN)
++			snprintf(why, sizeof(why), "during startup (main returned %d) before the first firmware iteration: see the message above", detail);
++		else
++			snprintf(why, sizeof(why), "during startup (exit()) before the first firmware iteration: see the message above");
++		rp_exit(2, why);
++	}
++	if (!r)
++		rp_exit(0, "the replay ends at the end of the recording (no END record)");
++	rp_describe(r, e, sizeof(e));
++	if (r->kind == RR_END && rp_async_end(r) && (reason == RR_END_RETURN || rr_async(reason, detail))) {
++		snprintf(why, sizeof(why), "the recording ends here (%s); the replay: %s", e, g);	/* stopped from outside */
++		rp_exit(0, why);
++	}
++	rp_continue = 0;
++	if (rp_wd_fired && r->kind != RR_END) {
++		snprintf(why, sizeof(why), "the replay watchdog fired: no input for %u s where the recording goes on "
++			 "(a slow host: E5RT_REPLAY_WATCHDOG=<seconds>, 0 = off)", rp_wd);
++		rp_diverge(r, rp_taken, why, e, g);
++	}
++	if (!rp_wd_fired && rr_async(reason, detail)) {	/* SIGTERM to the replay (terminate(), a recorded E5RT_POOL_DUMP) */
++		snprintf(why, sizeof(why), "stopped from outside (%s) before the end of the recording", g);
++		rp_exit(0, why);
++	}
++	rp_diverge(r, rp_taken, r->kind == RR_END ? "the run ends otherwise than recorded" : "the replay ends here, the recording goes on", e, g);
++}
++
++/* ---- the API ---- */
++int e72rr_init(int *argc, char ***argv)
++{
++	if (*argc == 4 && !strcmp((*argv)[2], "--replay"))
++		return rp_init(argc, argv);
++	rp_obs_ignored();
++	const char *path = getenv("E5RT_REC");
++	if (path && *path)
++		return rr_start(*argc, *argv, path);
++	if (getenv("E5RT_REC_FAKEDEV")) {
++		fprintf(stderr, "E5RT_REC_FAKEDEV needs E5RT_REC=<file>\n");
++		return 2;
++	}
++	return 0;
++}
++int e72rr_fakedev(void) { return rr_fake; }
++uint64_t e72rr_virtual_us(void) { return rr_virtual; }
++unsigned int e72rr_alarm(unsigned int seconds)
++{
++	if (e72rr_mode != E72RR_REPLAY)
++		return alarm(seconds);
++	if (rp_wd) {	/* the replay's own watchdog, where the runtime arms its alarm */
++		rp_wd_taken = rp_taken;
++		alarm(seconds ? rp_wd : 0);
++	}
++	return 0;
++}
++int e72rr_watchdog(void)
++{
++	if (e72rr_mode != E72RR_REPLAY || !rp_wd)
++		return 0;
++	if (rp_taken != rp_wd_taken) {	/* records were taken since: slow, not stuck */
++		rp_wd_taken = rp_taken;
++		alarm(rp_wd);
++		return 1;
++	}
++	rp_wd_fired = 1;
++	return 0;
++}
++
++int e72rr_clock(unsigned int site, uint64_t *us)
++{
++	if (e72rr_mode == E72RR_REPLAY) {
++		*us = rp_take(RR_CLK, site)->value;
++		return 0;
++	}
++	struct timespec t;
++	if (clock_gettime(CLOCK_MONOTONIC, &t))
++		return -1;
++	*us = (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
++	if (rr_on)
++		rec_clk(site, *us);
++	return 0;
++}
++int e72rr_clock_until(unsigned int site, uint64_t end, uint64_t *us)
++{
++	if (e72rr_mode == E72RR_REPLAY) {
++		struct rp_rec *r = rp_take(RR_CLK, site);
++		*us = r->value;
++		if (*us < end) {
++			char e[300], g[120];
++			rp_describe(r, e, sizeof(e));
++			snprintf(g, sizeof(g), "a busy wait until %llu us", (unsigned long long)end);
++			rp_diverge(r, r->index, "the recorded wait ended before its end time", e, g);
++		}
++		return 0;
++	}
++	struct timespec t;
++	do {
++		if (clock_gettime(CLOCK_MONOTONIC, &t))
++			return -1;
++		*us = (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
++	} while (*us < end);
++	if (rr_on)
++		rec_clk(site, *us);
++	return 0;
++}
++int e72rr_iter(unsigned int site, int go, uint32_t (*checkpoint)(uint32_t crc))
++{
++	if (e72rr_mode == E72RR_REPLAY) {
++		struct rp_rec *r = rp_peek();	/* the recording decides, not the clock or hs_stop */
++		if (!r || r->kind == RR_END || (site == RR_S_ITER_LIVE && r->kind == RR_MDI_STATUS && r->site == RR_S_MDI_STATUS_END))
++			return 0;
++		rr_iters++;
++		rp_take(RR_ITER, site);
++		if (rr_iters == 1 || !(rr_iters % RR_CKPT_EVERY)) {
++			r = rp_take(RR_CKPT, site);
++			uint32_t got = checkpoint(0);
++			if (got != r->f[0]) {
++				const uint64_t f[RR_FIELDS] = {got};
++				rp_request(r, f, 0, "checkpoint CRC (task queues, MDI rings, counters, HAL/OS timers)");
++			}
++		}
++		return 1;
++	}
++	if (!go)
++		return 0;
++	rr_iters++;
++	if (rr_on) {
++		rec(RR_ITER, site, NULL, NULL);
++		if (rr_iters == 1 || !(rr_iters % RR_CKPT_EVERY)) {
++			const uint64_t f[1] = {checkpoint(0)};
++			rec(RR_CKPT, site, f, NULL);
++		}
++	}
++	return 1;
++}
++int e72rr_poll(unsigned int site, struct pollfd *fds, nfds_t nfds, int timeout)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return poll(fds, nfds, timeout);
++	if (e72rr_mode == E72RR_REPLAY) {	/* no sleep */
++		struct rp_rec *r = rp_take(RR_POLL, site);
++		if (r->f[0] != nfds) {
++			const uint64_t f[RR_FIELDS] = {nfds, r->f[1], r->f[2], r->f[3], r->f[4], r->f[5]};
++			rp_request(r, f, 0, "poll on another number of descriptors");
++		}
++		for (nfds_t i = 0; i < nfds; i++)
++			fds[i].revents = i < 3 ? (short)r->f[3 + i] : 0;
++		return (int)rp_ret(r->f[1], r->f[2]);
++	}
++	int ret = rr_fake ? fake_poll(site, fds, nfds, timeout) : poll(fds, nfds, timeout), err = ret < 0 ? errno : 0;
++	if (rr_on) {
++		const uint64_t f[6] = {nfds, zz(ret), err, nfds > 0 ? (uint16_t)fds[0].revents : 0,
++				       nfds > 1 ? (uint16_t)fds[1].revents : 0, nfds > 2 ? (uint16_t)fds[2].revents : 0};
++		rec(RR_POLL, site, f, NULL);
++	}
++	errno = err;
++	return ret;
++}
++int e72rr_open(unsigned int site, const char *path, int flags)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return open(path, flags);
++	if (e72rr_mode == E72RR_REPLAY) {	/* no device is opened: a placeholder fd */
++		struct rp_rec *r = rp_take(RR_OPEN, site);
++		int64_t ret = rp_ret(r->f[0], r->f[1]);
++		return ret < 0 ? -1 : RR_VFD + (int)site;
++	}
++	int fd = rr_fake ? RR_VFD + (int)site : open(path, flags), err = fd < 0 ? errno : 0;
++	if (rr_on) {
++		const uint64_t f[2] = {zz(fd), err};
++		rec(RR_OPEN, site, f, NULL);
++	}
++	errno = err;
++	return fd;
++}
++int e72rr_close(int fd)
++{
++	if ((e72rr_mode == E72RR_REPLAY || rr_fake) && fd >= RR_VFD && fd < RR_VFD + RR_SITES)
++		return 0;
++	return close(fd);
++}
++static int64_t rp_ioctl(unsigned site, unsigned long request, void *arg)
++{
++	struct rp_rec *r;
++	switch (request) {
++	case RR_IOC_STATUS:
++		r = rp_take(RR_MDI_STATUS, site);
++		if (!r->f[0])
++			memcpy(arg, &r->st, sizeof(r->st));
++		return rp_ret(r->f[0], r->f[1]);
++	case RR_IOC_BUFFERS: {
++		uint32_t mode = *(uint32_t *)arg;
++		r = rp_take(RR_MDI_BUFFERS, site);
++		if (r->f[0] != mode) {
++			const uint64_t f[RR_FIELDS] = {mode, r->f[1], r->f[2], r->f[3]};
++			rp_request(r, f, r->n, "BUFFERS mode");
++		}
++		if (r->n && r->n != DSP_SIZE)
++			rp_corrupt("a BUFFERS snapshot of the wrong size");
++		if (r->n)
++			rp_payload((void *)(uintptr_t)DSP_BUF, DSP_SIZE);
++		return rp_ret(r->f[1], r->f[2]);
++	}
++	case RR_IOC_PUT: {
++		const struct rr_mdi_put *p = arg;
++		uint32_t crc = e72rr_crc32(0, (const void *)(uintptr_t)p->buffer, p->size);
++		r = rp_take(RR_MDI_DSP_PUT, site);
++		if (r->f[0] != p->offset || r->f[1] != p->size || r->f[2] != crc) {
++			const uint64_t f[RR_FIELDS] = {p->offset, p->size, crc, r->f[3], r->f[4]};
++			rp_request(r, f, 0, r->f[0] == p->offset && r->f[1] == p->size ? "DSP_PUT: the uplink transport block's bytes differ (CRC)" :
++					    "DSP_PUT request (uplink transport block)");
++		}
++		return rp_ret(r->f[3], r->f[4]);
++	}
++	case RR_IOC_GET: {
++		const struct rr_mdi_put *g = arg;
++		r = rp_take(RR_MDI_DSP_GET, site);
++		if (r->f[0] != g->offset || r->f[1] != g->size) {
++			const uint64_t f[RR_FIELDS] = {g->offset, g->size, r->f[2], r->f[3], r->f[4]};
++			rp_request(r, f, r->n, "DSP_GET range");
++		}
++		if (r->n)
++			rp_payload((void *)(uintptr_t)g->buffer, g->size);
++		return rp_ret(r->f[2], r->f[3]);
++	}
++	}
++	uint32_t *q = arg, in[4] = {0};	/* the SIM bridge */
++	unsigned nr = _IOC_NR(request);
++	memcpy(in, arg, _IOC_SIZE(request) < sizeof(in) ? _IOC_SIZE(request) : sizeof(in));
++	r = rp_take(RR_SIM_IOCTL, site);
++	if (r->f[0] != nr || r->f[1] != in[0] || r->f[2] != in[1] || r->f[3] != in[2] || r->f[4] != in[3]) {
++		const uint64_t f[RR_FIELDS] = {nr, in[0], in[1], in[2], in[3], r->f[5], r->f[6], r->f[7]};
++		rp_request(r, f, 0, "SIM bridge request");
++	}
++	int64_t ret = rp_ret(r->f[5], r->f[6]);
++	if (ret >= 0 && (request == ISI_SIM_REG || request == ISI_SIM_PMIC))
++		q[2] = (uint32_t)r->f[7];
++	else if (ret >= 0 && request == ISI_SIM_ADC)
++		q[1] = (uint32_t)r->f[7];
++	return ret;
++}
++int e72rr_ioctl(unsigned int site, int fd, unsigned long request, void *arg)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return ioctl(fd, request, arg);
++	if (e72rr_mode == E72RR_REPLAY)
++		return (int)rp_ioctl(site, request, arg);
++	uint32_t in[4] = {0};
++	if (_IOC_TYPE(request) == 'S')	/* the request before the kernel writes .value */
++		memcpy(in, arg, _IOC_SIZE(request) < sizeof(in) ? _IOC_SIZE(request) : sizeof(in));
++	int ret = rr_fake ? fake_ioctl(request, arg) : ioctl(fd, request, arg), err = ret < 0 ? errno : 0;
++	if (rr_on)
++		switch (request) {
++		case RR_IOC_STATUS: {
++			const uint32_t *c = arg, *p = &rr_st.version;
++			uint64_t f[8];
++			f[0] = zz(ret);
++			f[1] = err;
++			for (unsigned i = 0; i < 6; i++)
++				f[2 + i] = ret ? 0 : zz((int32_t)(c[i] - p[i]));
++			if (!ret)
++				rr_st = *(const struct rr_mdi_status *)arg;
++			rec(RR_MDI_STATUS, site, f, NULL);
++			break;
++		}
++		case RR_IOC_BUFFERS: {
++			uint32_t mode = *(uint32_t *)arg;
++			const uint64_t f[4] = {mode, zz(ret), err, !ret && mode == 1 ? DSP_SIZE : 0};
++			rec(RR_MDI_BUFFERS, site, f, (const void *)(uintptr_t)DSP_BUF);
++			break;
++		}
++		case RR_IOC_PUT: {
++			const struct rr_mdi_put *p = arg;
++			const uint64_t f[5] = {p->offset, p->size, e72rr_crc32(0, (const void *)(uintptr_t)p->buffer, p->size), zz(ret), err};
++			rec(RR_MDI_DSP_PUT, site, f, NULL);
++			break;
++		}
++		case RR_IOC_GET: {
++			const struct rr_mdi_put *g = arg;
++			const uint64_t f[5] = {g->offset, g->size, zz(ret), err, ret ? 0 : g->size};
++			rec(RR_MDI_DSP_GET, site, f, (const void *)(uintptr_t)g->buffer);
++			break;
++		}
++		default: {
++			const uint32_t *q = arg;
++			uint32_t value = request == ISI_SIM_REG || request == ISI_SIM_PMIC ? q[2] : request == ISI_SIM_ADC ? q[1] : 0;
++			const uint64_t f[8] = {_IOC_NR(request), in[0], in[1], in[2], in[3], zz(ret), err, value};
++			rec(RR_SIM_IOCTL, site, f, NULL);
++		}
++		}
++	errno = err;
++	return ret;
++}
++ssize_t e72rr_read(unsigned int site, int fd, void *buf, size_t count)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return read(fd, buf, count);
++	struct rp_rec *r;
++	if (e72rr_mode == E72RR_REPLAY)
++		switch (site) {
++		case RR_S_MDI_READ: {
++			r = rp_take(RR_MDI_READ, site);
++			int64_t ret = rp_ret(r->f[0], r->f[1]);
++			if (ret == 16 && count >= 16) {
++				const uint32_t d[4] = {(uint32_t)r->f[2], (uint32_t)r->f[3], (uint32_t)r->f[4], (uint32_t)r->f[5]};
++				uint32_t off = 0;
++				if (r->n && rx_payload(d, &off) != r->n)
++					rp_corrupt("an rx payload that does not fit its descriptor");
++				if (r->n)
++					rp_payload((void *)(uintptr_t)(DSP_BUF + off), r->n);	/* the kernel's copy into the window */
++				memcpy(buf, d, 16);
++			}
++			return ret;
++		}
++		case RR_S_SIM_READ: {
++			r = rp_take(RR_SIM_READ, site);
++			int64_t ret = rp_ret(r->f[0], r->f[1]);
++			uint32_t v = (uint32_t)r->f[2];
++			size_t k = ret < 0 ? 0 : ret < 4 ? (size_t)ret : 4;
++			memcpy(buf, &v, k < count ? k : count);
++			return ret;
++		}
++		default:
++			r = rp_take(RR_ISI_READ, site);
++			if (r->n > count)
++				rp_corrupt("a backend frame larger than the read");
++			if (r->n)
++				rp_payload(buf, r->n);
++			return rp_ret(r->f[0], r->f[1]);
++		}
++	ssize_t n = rr_fake ? fake_read(site, buf, count) : read(fd, buf, count);
++	int err = n < 0 ? errno : 0;
++	if (rr_on)
++		switch (site) {
++		case RR_S_MDI_READ: {
++			uint32_t d[4] = {0}, off = 0, pn = 0;
++			if (n == 16) {
++				memcpy(d, buf, 16);
++				pn = rx_payload(d, &off);
++			}
++			const uint64_t f[7] = {zz(n), err, d[0], d[1], d[2], d[3], pn};
++			rec(RR_MDI_READ, site, f, (const void *)(uintptr_t)(DSP_BUF + off));
++			break;
++		}
++		case RR_S_SIM_READ: {
++			uint32_t v = 0;
++			if (n > 0)
++				memcpy(&v, buf, n < 4 ? (size_t)n : 4);
++			const uint64_t f[3] = {zz(n), err, v};
++			rec(RR_SIM_READ, site, f, NULL);
++			break;
++		}
++		default: {
++			const uint64_t f[3] = {zz(n), err, n > 0 ? n : 0};
++			rec(RR_ISI_READ, site, f, buf);
++		}
++		}
++	errno = err;
++	return n;
++}
++ssize_t e72rr_write(unsigned int site, int fd, const void *buf, size_t count)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return write(fd, buf, count);
++	uint32_t d[4] = {0}, pn = 0;
++	const uint8_t *p = NULL;
++	if (site == RR_S_MDI_WRITE && count == 16) {
++		memcpy(d, buf, 16);
++		pn = tx_payload(d, &p);
++	}
++	if (e72rr_mode == E72RR_REPLAY) {	/* the firmware's output against the recorded one */
++		if (site == RR_S_MDI_WRITE) {
++			struct rp_rec *r = rp_take(RR_MDI_WRITE, site);
++			long diff = rp_payload_cmp(p, pn);
++			if (r->f[0] != d[0] || r->f[1] != d[1] || r->f[2] != d[2] || r->f[3] != d[3] || diff >= 0) {
++				char what[160];
++				const uint64_t f[RR_FIELDS] = {d[0], d[1], d[2], d[3], r->f[4], r->f[5], pn};
++				if (diff >= 0)
++					snprintf(what, sizeof(what), "MDI tx to the DSP: the payload differs from byte %ld", diff);
++				else
++					snprintf(what, sizeof(what), "MDI tx to the DSP: the descriptor differs");
++				rp_request(r, f, pn, what);
++			}
++			return rp_ret(r->f[4], r->f[5]);
++		}
++		struct rp_rec *r = rp_take(RR_ISI_WRITE, site);
++		long diff = rp_payload_cmp(buf, count);
++		if (r->f[0] != count || diff >= 0) {
++			char what[160];
++			const uint64_t f[RR_FIELDS] = {count, r->f[1], r->f[2], count};
++			snprintf(what, sizeof(what), "ISI frame to Linux: differs from byte %ld", diff);
++			rp_request(r, f, count, what);
++		}
++		return rp_ret(r->f[1], r->f[2]);
++	}
++	ssize_t n = rr_fake ? fake_write(site, buf, count) : write(fd, buf, count);
++	int err = n < 0 ? errno : 0;
++	if (rr_on) {
++		if (site == RR_S_MDI_WRITE) {
++			const uint64_t f[7] = {d[0], d[1], d[2], d[3], zz(n), err, pn};
++			rec(RR_MDI_WRITE, site, f, p);
++		} else {
++			const uint64_t f[4] = {count, zz(n), err, count};
++			rec(RR_ISI_WRITE, site, f, buf);
++		}
++	}
++	errno = err;
++	return n;
++}
++ssize_t e72rr_pread(unsigned int site, int fd, void *buf, size_t count, off_t offset)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return pread(fd, buf, count, offset);
++	if (e72rr_mode == E72RR_REPLAY) {
++		struct rp_rec *r = rp_take(RR_POOL2_PREAD, site);
++		if (r->f[0] != (uint64_t)offset || r->f[1] != count) {
++			const uint64_t f[RR_FIELDS] = {(uint64_t)offset, count, r->f[2], r->f[3], r->f[4]};
++			rp_request(r, f, r->n, "pool-2 refresh range");
++		}
++		if (r->n)
++			rp_payload(buf, count);
++		return rp_ret(r->f[2], r->f[3]);
++	}
++	ssize_t n = rr_fake ? (ssize_t)count : pread(fd, buf, count, offset);
++	int err = n < 0 ? errno : 0;
++	if (rr_on) {
++		const uint64_t f[5] = {(uint64_t)offset, count, zz(n), err, n > 0 ? n : 0};
++		rec(RR_POOL2_PREAD, site, f, buf);
++	}
++	errno = err;
++	return n;
++}
++int e72rr_sim_mmio(int fd, uint32_t pc, struct isi_sim_reg *q)
++{
++	if (e72rr_mode == E72RR_OFF)
++		return ioctl(fd, ISI_SIM_REG, q);
++	if (e72rr_mode == E72RR_REPLAY) {
++		struct rp_rec *r = rp_take(RR_SIM_MMIO, RR_S_SIM_TRAP);
++		if (r->f[0] != pc || r->f[1] != q->offset || r->f[2] != q->size || r->f[3] != q->write || r->f[4] != q->value) {
++			const uint64_t f[RR_FIELDS] = {pc, q->offset, q->size, q->write, q->value, r->f[5], r->f[6], r->f[7]};
++			rp_request(r, f, 0, "SIM register access by the firmware");
++		}
++		int64_t ret = rp_ret(r->f[5], r->f[6]);
++		if (ret >= 0)
++			q->value = (uint32_t)r->f[7];
++		return (int)ret;
++	}
++	const struct isi_sim_reg in = *q;
++	int ret = rr_fake ? fake_reg(q) : ioctl(fd, ISI_SIM_REG, q), err = ret < 0 ? errno : 0;
++	if (rr_on) {
++		const uint64_t f[8] = {pc, in.offset, in.size, in.write, in.value, zz(ret), err, q->value};
++		rec(RR_SIM_MMIO, RR_S_SIM_TRAP, f, NULL);
++	}
++	errno = err;
++	return ret;
++}
++int e72rr_ramdrives(uint32_t pa, void *dst, uint32_t size)
++{
++	if (e72rr_mode == E72RR_REPLAY) {
++		struct rp_rec *r = rp_take(RR_RAMDRIVES, RR_S_RAMDRIVES);
++		if (rp_ret(r->f[0], r->f[1]) < 0) {
++			perror("RAM drives (recorded)");
++			return -1;
++		}
++		if (r->n != size)
++			rp_corrupt("RAM drives of the wrong size");
++		rp_payload(dst, size);
++		return 0;
++	}
++	int ret = 0, err = 0;
++	if (rr_fake) {
++		if (fake_file("low-11200000.bin", FW(0, E72_RAMDRIVES_DUMP_OFF), dst, size)) {
++			err = errno ? errno : EIO;
++			fprintf(stderr, "fake RAM drives: %s/low-11200000.bin: %s\n", rr_imgdir, strerror(err));
++			ret = -1;
++		}
++	} else {
++		int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
++		void *phys = MAP_FAILED;
++		if (fd < 0) {
++			err = errno;
++			perror("/dev/mem");
++		} else {
++			phys = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, pa);	/* the address never reaches the firmware */
++			err = phys == MAP_FAILED ? errno : 0;
++			close(fd);
++			if (phys == MAP_FAILED) {
++				errno = err;
++				perror("RAM drives");
++			}
++		}
++		if (phys == MAP_FAILED)
++			ret = -1;
++		else {
++			memcpy(dst, phys, size);
++			munmap(phys, size);
++		}
++	}
++	if (rr_on) {
++		const uint64_t f[3] = {zz(ret), err, ret ? 0 : size};
++		rec(RR_RAMDRIVES, RR_S_RAMDRIVES, f, dst);
++	}
++	errno = err;
++	return ret;
++}
++
++/* the recorded run ends: the writer thread stops, the rest of the ring and END go out with write()
++ * (async-signal-safe), then the summary. A recording cut short (rec_put) keeps its records, no END. */
++static void rr_end(int reason, int detail)
++{
++	int was_on = rr_on;
++	rr_on = 0;
++	alarm(0);
++	atomic_store(&rr_stopping, 1);
++	int free_ = 0;
++	for (unsigned i = 0; !atomic_compare_exchange_strong(&rr_owner, &free_, 2); i++) {
++		free_ = 0;
++		if (i >= 5000) {
++			rr_msg("the writer thread is stuck, END not written", NULL, 0);
++			return;
++		}
++		struct timespec d = {0, 1000000};
++		nanosleep(&d, NULL);
++	}
++	char text[300];
++	int err = rr_write_failed ? EIO : rr_drain();
++	if (!err && was_on) {
++		static char align[1024];
++		uint8_t b[2 + RR_FIELDS * 10] = {RR_END, RR_S_END};
++		uint32_t an = read_small("/proc/cpu/alignment", align, sizeof(align)), n = 2;
++		const uint64_t f[RR_FIELDS] = {reason, zz(detail), rr_iters, rr_stalls, an};
++		for (unsigned i = 0; i < 5; i++)
++			n += put_varint(b + n, f[i]);
++		err = rr_write_all(b, n);
++		if (!err)
++			err = rr_write_all(align, an);
++		rr_records++;
++		rr_bytes += n + an;
++	}
++	fdatasync(rr_fd);
++	uint64_t ms = (mono_ns() - rr_t0) / 1000000;
++	int n = snprintf(text, sizeof(text), "e72rr: recording %s (%s %d): %llu records (%llu%% repeats), %llu bytes, %llu iterations in %llu.%03llu s (%llu/s, %llu bytes/s), ring peak %u KB, %llu stalls (%llu ms)\n",
++			 err ? "incomplete" : was_on ? "closed" : "cut short, no END", reason == RR_END_RETURN ? "main returned" : reason == RR_END_EXIT ? "exit" : "signal", detail,
++			 (unsigned long long)rr_records, (unsigned long long)(rr_records ? rr_same * 100 / rr_records : 0),
++			 (unsigned long long)rr_bytes, (unsigned long long)rr_iters, (unsigned long long)(ms / 1000), (unsigned long long)(ms % 1000),
++			 (unsigned long long)(ms ? rr_iters * 1000 / ms : 0), (unsigned long long)(ms ? rr_bytes * 1000 / ms : 0),
++			 (rr_ring_peak > rr_ring_peak_w ? rr_ring_peak : rr_ring_peak_w) >> 10, (unsigned long long)rr_stalls, (unsigned long long)rr_stall_ms);
++	if (n > 0)
++		write(2, text, n < (int)sizeof(text) ? n : (int)sizeof(text) - 1);
++}
++/* The end runs on its own stack. A run ends from main, atexit, the signal altstack, the trap stack
++ * (e5rt-sim.c: firmware assert, reset, ring panic, SBIF), a hook (hook stack), the DSP_GET veneer and
++ * the KASUMI shims (8 KB stacks): the summary and the replay's verdict print 64-bit values, which
++ * glibc's printf only reads right with the AAPCS 8-byte stack alignment, and take a few KB. */
++static uint64_t rr_end_stack[4096];	/* 32 KB */
++__attribute__((naked)) static void rr_on_stack(int reason, int detail, void (*fn)(int, int), void *top)
++{
++	__asm__ volatile("push {r4, lr}\n"
++			 "mov r4, sp\n"
++			 "mov sp, r3\n"
++			 "blx r2\n"
++			 "mov sp, r4\n"
++			 "pop {r4, pc}\n");
++}
++void e72rr_end(int reason, int detail)
++{
++	static volatile sig_atomic_t ending;
++	if (e72rr_mode == E72RR_OFF)
++		return;
++	sigset_t block;
++	sigemptyset(&block);
++	sigaddset(&block, SIGALRM);	/* the final flush can take seconds on the SD card */
++	sigaddset(&block, SIGTERM);
++	if (e72rr_mode == E72RR_RECORD) {	/* a recording also stops on these (e5rt-sim.c stop_signals) */
++		sigaddset(&block, SIGINT);
++		sigaddset(&block, SIGHUP);
++		sigaddset(&block, SIGQUIT);
++	}
++	sigprocmask(SIG_BLOCK, &block, NULL);
++	if (ending || getpid() != rr_pid)	/* once (a fault inside: the caller exits); never in an E5RT_HS_TRACE child */
++		return;
++	ending = 1;
++	rr_on_stack(reason, detail, e72rr_mode == E72RR_REPLAY ? rp_end : rr_end, rr_end_stack + sizeof(rr_end_stack) / sizeof(rr_end_stack[0]));
++}
+diff --git a/linux/e5-cell/sim/e72rr.h b/linux/e5-cell/sim/e72rr.h
+new file mode 100644
+index 0000000..fa6b134
+--- /dev/null
++++ b/linux/e5-cell/sim/e72rr.h
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* e72-linux: flight recorder and offline replayer for e72rt.
++ *
++ *   record (phone):  E5RT_REC=<file> e72rt <imgdir> --mdi <dev> ... (the live mode only)
++ *   replay (PC):     qemu-arm -cpu arm1176 e72rt <imgdir> --replay <file>
++ *
++ * One static binary does both. With Part A (fw_entry.h) nothing that depends on the process reaches
++ * the firmware, so given the same inputs the firmware takes the same instruction path under qemu as
++ * on the phone. The recorder logs every input at the call that delivers it: device syscalls with
++ * their results and the memory the kernel writes behind them (DSP window payloads, DSP_GET, pool 2,
++ * the BUFFERS snapshot, the RAM drives), the firmware-visible clock (sim_runtime.c now_us(),
++ * os_timer_runtime.c sync_clock()) and the serve-loop iterations. Replay opens no device and never
++ * sleeps: each wrapper takes the next record, checks its kind and call site (and, for outputs, the
++ * request: MDI tx descriptor + payload, ISI frame, DSP_PUT, SIM ioctl request, SIM register access),
++ * and returns the recorded result. In replay the runtime's alarm() arms the replay watchdog instead.
++ *
++ * Phone side: the main thread only encodes into a preallocated ring (4 MB, .bss; no syscall, no
++ * stdio, no lock); a writer thread (all signals blocked, nice +10) writes the file and fdatasync()s
++ * about once a second. A full ring makes the main thread wait (counted as stalls): nothing is
++ * dropped. A card that keeps the ring full for 1 s ends the recording at that record (no END; the
++ * runtime's 2 s alarm would end the run otherwise). The writer hands the card at most 64 KB per
++ * write() and frees that ring space at once. The remaining ring and an END record are written
++ * synchronously (write(), async-signal-safe) when the run ends: main returns (an early return
++ * during startup too: END "main returned <status>"), an exit path of the runtime (exit(), the
++ * firmware assert/reset/ring-panic traps, SIM/OS timer/SBIF/KASUMI fatal errors), failure() (fatal
++ * signals), terminate() (SIGTERM with E5RT_POOL_DUMP). e72rr_end runs on its own 8-byte-aligned
++ * stack, whoever calls it. Write errors stop the recording, never the runtime. No size limit
++ * (O_LARGEFILE).
++ * The clean stop is SIGTERM: the serve loop ends and main returns 0 (with E5RT_POOL_DUMP:
++ * terminate(), exit 143); a recording takes SIGINT, SIGHUP and SIGQUIT the same way (without
++ * E5RT_REC and in a replay those keep their default action). Any other end (SIGKILL, power loss)
++ * leaves the file without END and loses what the writer had not written yet (it writes every
++ * 50 ms and fdatasync()s about once a second).
++ * E5RT_DSP_DIRECT is refused (the DSP would write the mapped window behind the recorder's back).
++ * The recording is private data: SIM card bytes, full MDI/ISI payloads (f0/14 carries Kc),
++ * IMEI-derived state, and the IMEISV the firmware sends to the network when asked (MM Identity
++ * Response and the like are MDI_WRITE payloads). The IMEI file itself is not in the header: give
++ * E5RT_IMEI_FILE again for replay.
++ * Nothing here prints payload bytes or checksums of them (SIM FIFO values neither), except what a
++ * replay's observers are asked for: their watch lines and dumps show firmware memory and are as
++ * private as the recording.
++ *
++ * Replay applies the recorded E5RT_* settings that change the firmware path (SIM_DEVICE, OS_CLOCK,
++ * NO_DSP_GET, NO_UL_PUT, MSG_TRACE, SIM_TRACE, HS_TRACE, DSP_GET_TEST; POOL_DUMP and MEAS_TAP as
++ * present/absent, MEAS_TAP's output path from the replay environment or /dev/null, while a replay
++ * writes no pool dump at all: its terminate() ends in e72rr_end, which exits first; IMEI_FILE must
++ * be present in both or neither) and clears E5RT_DSP_DIRECT / E5RT_REC*. Observers may differ: QUIET,
++ * TX_DUMP, RX_DUMP, DUMP_RES, INV_LOG, PERIPH_WATCH, PROBES, OS_TRACE, FIFO, HS_DIR, MEAS_FILTER, and
++ * the replay's own WATCH, REPLAY_DUMP, REPLAY_BREAK (OBSERVERS below).
++ * It refuses another binary or other images (size + CRC of each file), and pins glibc's stack guard
++ * to the recorded value. The binary check is the CRC of .text only (__executable_start..etext, the
++ * ELF header page included, so the unstripped twin is refused too): a rebuild that changes only
++ * .rodata or .data passes it, which is why the host wrapper also compares the md5 of the binary with
++ * the "e72rt md5:" line of the recording's meta.txt. Log-only clocks (e5rt-sim.c now_us/monotonic_ms)
++ * return the virtual time = the value of the last CLK record taken (a record the replay only looks
++ * at, as e72rr_iter and rp_end do, does not move it). First mismatch: a DIVERGENCE report (record
++ * index, file offset, iteration, virtual time, recording vs replay, the last 16 records) and exit 3;
++ * E5RT_REPLAY_CONTINUE=1 reports, re-synchronises on the next record of the asked kind and site, and
++ * goes on (exit 3 at the end if anything diverged). End of the recording, the replay reaching the
++ * recorded END the same way, or a recorded END from outside the firmware's path (SIGTERM, SIGINT,
++ * the watchdog's SIGALRM, exit 143) where the replay needs its next input or ends by itself: a
++ * summary and exit 0. A replay that gives up on its own before its first serve/live iteration (main
++ * returns early: a bad IMEI file, a device or setup error; exit() in image()/region(): a missing
++ * file, a VA already taken) where the recording goes on prints "replay failed during startup (main
++ * returned N) before the first firmware iteration: see the message above" and exits 2, as a refusal
++ * does; the same early END as recorded is a match. The replay watchdog
++ * (E5RT_REPLAY_WATCHDOG=<seconds>, default 60, 0 = off) is armed where the runtime arms its alarm
++ * and ends a replay that takes no record for that long, as the phone's alarm ended a firmware that
++ * spun without input. gdb passes SIGALRM on to the program by default, so a breakpoint pause longer
++ * than the watchdog would end the replay with a false divergence: a gdb session sets
++ * E5RT_REPLAY_WATCHDOG=0 (the host wrapper does) or uses "handle SIGALRM nopass". A SIGTERM to the
++ * replay itself is ignored (the recording decides when the serve loop ends), except with a recorded
++ * E5RT_POOL_DUMP: terminate() stops it ("stopped from outside", exit 0).
++ *
++ * OBSERVERS (replay only; in any other run one line "e72rr: <names> ignored outside --replay" on
++ * stderr and nothing else). Never recorded (the header leaves them out), so a replay that sets them
++ * lists them as "observers differing". They change neither what the firmware sees nor the verdict:
++ * they read memory and write stdout and their files, take no record, call no firmware and run on
++ * their own 32 KB stack. A malformed setting refuses the replay (exit 2).
++ *   E5RT_WATCH=<addr>:<len>[,<addr>:<len>...]   hex address (0x optional), len decimal or 0x-hex,
++ *                                               1..4096 bytes, at most 16 ranges
++ *   E5RT_REPLAY_DUMP=<dir>:<when>[,<when>...]   memory dumps into <dir> (made 0700 if missing, files 0600)
++ *   E5RT_REPLAY_BREAK=<when>[,<when>...]        calls e72rr_break() (gdb: "break e72rr_break")
++ *   <when>: a virtual time in seconds of the phone's CLOCK_MONOTONIC, the base of the CLK records and
++ *   of every log time stamp of the runtime (1234.567; fractional part optional, at most 6 digits), or
++ *   "#<n>" = record index n (as DIVERGENCE reports and the inspector print it); at most 64 each.
++ * Check points: each time the replay takes a record (rp_take; the END too), after it is counted and
++ * the virtual time follows it, before its result or payload is applied; and each time a C ->
++ * firmware call returns (fw_entry_observer: every fw_enter*, nested calls from hooks included). At a
++ * check point "#<record>" is the index of the last record taken, <vt> the virtual time in s with 6
++ * decimals (the last CLK taken), <iter> the serve/live iterations so far, and <where> "<KIND>
++ * <site>/<name>" of that record at a record check point or "fw <function>[/<name>]" after a
++ * firmware call (even address). In this order:
++ *   watches: a range is armed (its snapshot taken, nothing printed) at the first check point where
++ *   it lies inside the regions the runtime mapped (e72rr_region, from region() in e5rt-sim.c); a
++ *   range still outside them when the first serve/live iteration is taken is named on stderr and
++ *   dropped. An armed range that differs from its snapshot prints one line on stdout and becomes the
++ *   new snapshot:
++ *     watch <vt> it <iter> #<record> <where> <addr>+<off>: <old hex> -> <new hex>[ (+<n> more bytes changed, the last at +<off>)]
++ *   <off> (hex) = the first changed byte; the line shows at most 32 bytes from there.
++ *   REPLAY_DUMP: at the first check point where <when> is reached (a time: <vt> >= it; #<n>: record n
++ *   taken), for each of these regions the runtime mapped, whole: firmware data c6800000, the DSP
++ *   window with pool 2 cb500000 (1 MB), the secure pool c6b00000, SRAM with the MDI rings c6018000,
++ *   the SBIF RAM drives cb600000: <dir>/dump-<when>-<start, 8 hex digits>.bin (<when> as given);
++ *   then <dir>/dump-<when>.txt ("when", "virtual time", "iteration", "record" with <where>,
++ *   "recording" lines, one "region <start> <size> <file> <name>" line per file), and on stdout
++ *     dump <when> at <vt> it <iter> #<record> <where>: <dir>/dump-<when>.txt
++ *   REPLAY_BREAK: at the first check point where <when> is reached, on stdout
++ *     break #<record> at <vt> it <iter> <where> (<when>)
++ *   then, after the dumps of that check point, e72rr_break(record, vt in us) is called on the
++ *   caller's stack (a gdb backtrace shows the runtime path). gdb: E5RT_REPLAY_WATCHDOG=0 qemu-arm -g
++ *   <port> ...; in gdb "target remote :<port>", then "symbol-file <the unstripped twin>" (after
++ *   connecting: gdb takes the stripped file from the target otherwise), "break e72rr_break",
++ *   "continue"; at the stop r0 = the record index and r3:r2 = the virtual time in us (the build has
++ *   no debug info for argument names); inspect or step, "continue".
++ *   A <when> the replay never reaches is named on stderr at its end. Two replays of one recording
++ *   with the same observers print the same lines.
++ *
++ * E5RT_REC_FAKEDEV=1 (record only, offline determinism test): the wrappers emulate the three devices
++ * (STATUS version 2 with stable ring headers, every published descriptor consumed by the next STATUS
++ * with a tx interrupt; sim reads EAGAIN; PMIC/ADC reads constant; IRQ, DSP_GET/PUT, pool 2 succeed
++ * without changing memory; BUFFERS and the RAM drives from <imgdir>/low-10000000.bin and
++ * low-11200000.bin; backend: an ISI version request (MTC, NET, GPDS, then the DSP's MTC at dev 0x7c,
++ * in turn) at iteration 50 and every 200 after, 12 in all; poll sleeps its timeout), with the real
++ * clock. mdi reads EAGAIN, except that the fake DSP answers a message published to it: an ack
++ * 0x19020001 for the AP buffer and, for a version request, a version reply (type 0x16, its payload
++ * copied into the window at offset 0x7e000 + n * 256, as the driver does), so both payload paths
++ * (MDI_WRITE compare, MDI_READ copy) run in the offline test.
++ *
++ * FILE FORMAT (little-endian; zlib CRC-32 everywhere)
++ *   header:
++ *     0  char[6] "E72RR1"          6  u16 version (1)          8  u32 header size (records start)
++ *    12  u32 flags (bit 0: fake devices)                      16  u32 CRC-32 of .text
++ *        (__executable_start..etext)                          20  u32 its size
++ *    24  u32 glibc __stack_chk_guard                          28  u32 checkpoint interval (iterations)
++ *    32  u64 CLOCK_MONOTONIC ns at start                      40  u64 CLOCK_REALTIME ns at start
++ *    48  u32 ring size                                        52  u32 0
++ *    56  lists, a string being u16 length + bytes (no NUL):
++ *        u16 argc, argc strings (argv)
++ *        u16 n, n strings "NAME=value": every E5RT_* variable at start but the replay's observers
++ *            (E5RT_WATCH, E5RT_REPLAY_DUMP, E5RT_REPLAY_BREAK)
++ *        u16 n, n x {string file name, u32 size, u32 CRC-32}: the image files of <imgdir> the
++ *            runtime loads (code, data, secure, pool-2 source, SIM window when present), whole files
++ *        string /proc/cpu/alignment at start (empty if unreadable)
++ *        string uname: "sysname release version machine"
++ *   records, back to back:
++ *     u8 kind | 0x80 (SAME), u8 site, then (not SAME) the kind's fields as LEB128 varints (unsigned,
++ *     7 bits per byte, low group first), then for kinds with a payload, payload bytes, their count
++ *     being the kind's last field. SAME: no fields, no payload; the fields are those of the last
++ *     full record at the same site (same kind; a full record with a payload clears that site's
++ *     reference, one without sets it). z = zigzag (v << 1 ^ v >> 63), e = errno (0 when ret >= 0).
++ *     kind              fields                                   payload (n = last field)
++ *      1 CLK            dz                                        -   value = previous CLK + dz (first: 0 + dz), us of CLOCK_MONOTONIC
++ *      2 POLL           nfds, z ret, e, revents[0..2]             -
++ *      3 MDI_STATUS     z ret, e, dz version, ap, dsp, rx, tx, event: 32-bit differences to the
++ *                       previous MDI_STATUS struct (all-zero at start; unchanged by a failed call) -
++ *      4 MDI_READ       z ret, e, d0, d1, d2, d3, n               bytes the kernel copied to DSP window offset d3-0x140000
++ *                       (ret 16, ((d2>>24)&0x1e)==0x16, n = swab16(d1&0xffff)+10, inside the window; else n = 0)
++ *      5 MDI_WRITE      d0, d1, d2, d3, z ret, e, n               type-06 payload (d2>>24 == 6): swab16(d1&0xffff)+6
++ *                       bytes at AP data offset d3+0x10000000-0x17d50000 (else n = 0); replay compares
++ *      6 MDI_DSP_GET    offset, size, z ret, e, n                 the size bytes now at DSP window offset (ret 0)
++ *      7 MDI_DSP_PUT    offset, size, CRC-32 of the bytes, z ret, e   -
++ *      8 POOL2_PREAD    offset in pool 2 (cb580000), size, z ret, e, n   ret bytes read (ret > 0)
++ *      9 MDI_BUFFERS    mode, z ret, e, n                         the 0x80000-byte window at cb500000 (mode 1, ret 0)
++ *     10 RAMDRIVES      z ret, e, n                               0xfc000 bytes at cb600000 (pa 0x11300000)
++ *     11 ISI_READ       z ret, e, n                               the frame (ret > 0)
++ *     12 ISI_WRITE      size, z ret, e, n                         the frame written; replay compares
++ *     13 SIM_READ       z ret, e, value                           -   value = the pending mask (LE u32)
++ *     14 SIM_IOCTL      cmd, a0, a1, a2, a3, z ret, e, value      -   cmd = _IOC_NR: 0 REG {offset, size,
++ *                       value, write}, 1 PMIC {device, reg, value, write}, 2 IRQ {number, enable, 0, 0},
++ *                       3 ADC {channel, value, 0, 0}: a0-a3 = the request, value = .value after the call
++ *     15 SIM_MMIO       pc, offset, size, write, value in, z ret, e, value out   (the SIGSEGV SIM trap)
++ *     16 OPEN           z ret (the fd), e                         -
++ *     17 ITER           -                                         -   a serve/live loop iteration starts
++ *     18 CKPT           CRC-32                                    -   after ITER 1 and every 128th: task
++ *                       queues (48 x 32 bytes at HOST_QUEUE-0x2f*0x20), the current task byte (SCHED+2),
++ *                       both MDI rings (c601bce0, 0x220 bytes), the counters c603334c/c6033350, the
++ *                       runtime's forwarded/seen_tx/seen_event, HAL timers, OS timers and OS id states
++ *     19 END            reason, z detail, iterations, stalls, n   /proc/cpu/alignment at the end
++ *                       reason 1: main returned (detail = status; an early return during startup
++ *                       too), 2: _exit path (detail = status:
++ *                       1 KASUMI patch or batch, 120 firmware assert, 121 firmware reset, 122 SIM
++ *                       fatal, 123 OS timer or MDI ring panic, 124 SBIF, 125 entry nesting, 143
++ *                       SIGTERM with E5RT_POOL_DUMP, -1 exit() elsewhere), 3: fatal signal or the
++ *                       watchdog's SIGALRM (detail = the signal number)
++ *   A file may end without END (power loss, a card that kept the ring full for 1 s): records up to
++ *   the last complete one are valid.
++ *   Site numbers (enum e72rr_site) and kinds are the format: only ever append. */
++#ifndef E72RR_H
++#define E72RR_H
++#include <stddef.h>
++#include <stdint.h>
++#include <poll.h>
++#include <sys/types.h>
++
++enum e72rr_kind {
++	RR_CLK = 1, RR_POLL = 2, RR_MDI_STATUS = 3, RR_MDI_READ = 4, RR_MDI_WRITE = 5, RR_MDI_DSP_GET = 6,
++	RR_MDI_DSP_PUT = 7, RR_POOL2_PREAD = 8, RR_MDI_BUFFERS = 9, RR_RAMDRIVES = 10, RR_ISI_READ = 11,
++	RR_ISI_WRITE = 12, RR_SIM_READ = 13, RR_SIM_IOCTL = 14, RR_SIM_MMIO = 15, RR_OPEN = 16,
++	RR_ITER = 17, RR_CKPT = 18, RR_END = 19,
++	RR_KINDS
++};
++
++/* call sites (file, function: what) */
++enum e72rr_site {
++	RR_S_CLK_HAL_WAIT = 1,		/* sim_runtime.c timer_wait: the poll timeout */
++	RR_S_CLK_HAL_SERVICE = 2,	/* timer_service: counters, due HAL timers */
++	RR_S_CLK_HAL_FIRED = 3,		/* timer_service, after a HAL timer callback */
++	RR_S_CLK_HAL_CREATE = 4,	/* firmware HAL timer create */
++	RR_S_CLK_HAL_REMAINING = 5,	/* firmware HAL timer remaining */
++	RR_S_CLK_DELAY = 6,		/* firmware delay(): its start */
++	RR_S_CLK_DELAY_FIRST = 7,	/* delay(): the first counter value (may set the counter epoch) */
++	RR_S_CLK_DELAY_END = 8,		/* delay(): the read that ended the busy wait (the loop is not logged) */
++	RR_S_CLK_SIM_TRACE = 9,		/* trace_event: the first 96 Gazoo SIM events */
++	RR_S_CLK_SIM_EVENT = 10,	/* E5RT_SIM_TRACE: sim_event, run_byte, apdu_trace_flush */
++	RR_S_CLK_SIM_DIAG = 11,		/* timer_report, SIM selftests */
++	RR_S_CLK_OS_REMAINING = 12,	/* os_timer_runtime.c: firmware timer remaining */
++	RR_S_CLK_OS_CANCEL = 13,	/* firmware timer cancel */
++	RR_S_CLK_OS_CREATE = 14,	/* firmware timer create */
++	RR_S_CLK_OS_NEXT = 15,		/* firmware next_remaining */
++	RR_S_CLK_OS_ELAPSED = 16,	/* firmware elapsed */
++	RR_S_CLK_OS_REBASE = 17,	/* firmware rebase */
++	RR_S_CLK_OS_ATTACH = 18,	/* isi_os_timer_attach: baseline, adopted deadlines */
++	RR_S_CLK_OS_SERVICE = 19,	/* isi_os_timer_service: due timers */
++	RR_S_CLK_OS_SELFTEST = 20,	/* the live OS timer selftest */
++	RR_S_ITER_SERVE = 21,		/* e5rt-sim.c serve(): one iteration */
++	RR_S_ITER_LIVE = 22,		/* live() without a backend: one iteration */
++	RR_S_POLL_SERVE = 23,
++	RR_S_POLL_LIVE = 24,
++	RR_S_OPEN_SIM = 25,		/* E5RT_SIM_DEVICE */
++	RR_S_OPEN_MDI = 26,
++	RR_S_OPEN_BACKEND = 27,
++	RR_S_OPEN_POOL2 = 28,		/* e72mem pool2 (lazily, from the first pool-2 invalidate) */
++	RR_S_MDI_BUFFERS = 29,
++	RR_S_MDI_STATUS_SETUP = 30,
++	RR_S_MDI_STATUS_PUMP = 31,
++	RR_S_MDI_STATUS_END = 32,	/* live() without a backend, after the loop */
++	RR_S_MDI_READ = 33,
++	RR_S_MDI_WRITE = 34,
++	RR_S_DSP_GET = 35,		/* the firmware's invalidate trap */
++	RR_S_DSP_GET_TAGS = 36,		/* dealloc_tags_refresh */
++	RR_S_DSP_PUT = 37,
++	RR_S_POOL2 = 38,
++	RR_S_RAMDRIVES = 39,
++	RR_S_ISI_READ = 40,
++	RR_S_ISI_WRITE = 41,
++	RR_S_SIM_PROBE = 42,		/* the ADC channel 19 probe at open */
++	RR_S_SIM_READ = 43,		/* pending interrupt mask */
++	RR_S_SIM_TRAP = 44,		/* SIM register access by firmware code (SIGSEGV) */
++	RR_S_REG_TRACE = 45,		/* trace_event FIFO status */
++	RR_S_REG_RX_BATCH = 46,		/* rx_batch_ready FIFO status */
++	RR_S_REG_DIAG = 47,		/* hardware_snapshot */
++	RR_S_PMIC_READ = 48,		/* firmware PMIC read */
++	RR_S_PMIC_WRITE = 49,		/* firmware PMIC write, attach write */
++	RR_S_PMIC_GAZOO_MASK = 50,
++	RR_S_PMIC_GAZOO_PENDING = 51,
++	RR_S_ADC = 52,
++	RR_S_IRQ = 53,			/* firmware IRQ enable/disable/bind */
++	RR_S_IRQ_REENABLE = 54,		/* isi_sim_service, after a SIM handler */
++	RR_S_END = 55,
++	RR_SITES
++};
++
++enum { RR_END_RETURN = 1, RR_END_EXIT = 2, RR_END_SIGNAL = 3 };
++
++#define E72RR_OFF 0
++#define E72RR_RECORD 1
++#define E72RR_REPLAY 2
++extern int e72rr_mode;
++static inline int e72rr_replaying(void) { return e72rr_mode == E72RR_REPLAY; }
++
++/* first thing in main: E5RT_REC starts the recorder; "--replay <file>" reads the header, checks the
++ * binary and the images, applies the recorded environment and replaces argc/argv by the recorded
++ * ones (imgdir from the command line). Nonzero: exit with that status. */
++int e72rr_init(int *argc, char ***argv);
++int e72rr_fakedev(void);		/* recording or replaying a fake-device run */
++uint64_t e72rr_virtual_us(void);	/* replay: the last recorded firmware clock */
++uint32_t e72rr_crc32(uint32_t crc, const void *p, size_t n);
++
++/* CLOCK_MONOTONIC in us; 0, or -1 if clock_gettime failed */
++int e72rr_clock(unsigned int site, uint64_t *us);
++/* busy-waits until the clock reaches end (replay: does not wait); the last reading in *us */
++int e72rr_clock_until(unsigned int site, uint64_t end, uint64_t *us);
++/* loop test of serve()/live(): returns go (record), the recording's answer (replay) */
++int e72rr_iter(unsigned int site, int go, uint32_t (*checkpoint)(uint32_t crc));
++int e72rr_poll(unsigned int site, struct pollfd *fds, nfds_t nfds, int timeout);
++int e72rr_open(unsigned int site, const char *path, int flags);
++int e72rr_close(int fd);
++int e72rr_ioctl(unsigned int site, int fd, unsigned long request, void *arg);
++ssize_t e72rr_read(unsigned int site, int fd, void *buf, size_t count);
++ssize_t e72rr_write(unsigned int site, int fd, const void *buf, size_t count);
++ssize_t e72rr_pread(unsigned int site, int fd, void *buf, size_t count, off_t offset);
++struct isi_sim_reg;
++int e72rr_sim_mmio(int fd, uint32_t pc, struct isi_sim_reg *request);
++/* the SBIF RAM drives: /dev/mem at pa into dst (record: + the bytes; replay: from the recording) */
++int e72rr_ramdrives(uint32_t pa, void *dst, uint32_t size);
++unsigned int e72rr_alarm(unsigned int seconds);	/* replay: the replay watchdog instead */
++/* SIGALRM handler, first: 1 = a replay that is only slow (re-armed, carry on), 0 = end the run */
++int e72rr_watchdog(void);
++/* the run ends: record: flush the ring + END (once, async-signal-safe); replay: compare with the
++ * recorded END and exit (0 = the same end, 3 = divergence, 2 = the replay failed during startup) */
++void e72rr_end(int reason, int detail);
++/* region() mapped a fixed region: the region table the replay's observers watch and dump in */
++void e72rr_region(uint32_t start, uint32_t size);
++/* E5RT_REPLAY_BREAK reached (OBSERVERS above): noinline, for gdb's "break e72rr_break" */
++void e72rr_break(unsigned int idx, uint64_t vt_us);
++#endif
+diff --git a/linux/e5-cell/sim/fw_entry.h b/linux/e5-cell/sim/fw_entry.h
+index f679a46..523b581 100644
+--- a/linux/e5-cell/sim/fw_entry.h
++++ b/linux/e5-cell/sim/fw_entry.h
+@@ -18,12 +18,14 @@
+  * alone leaves the SSP canary (AT_RANDOM, new every exec) and a path-dependent frame (svc on the
+  * phone, whose kernel has no vDSO; qemu's vDSO) under the firmware sp, and the hook returns with
+  * glibc temporaries in r1-r3/r12. The veneer runs the hook on HOOK_STACK and returns with
+- * r1-r3 = r12 = 0 (r1 kept for a 64-bit result), NZCV clear; r0 and r4-r11 as the hook left them.
++ * r1-r3 = r12 = 0 (r1 kept for a 64-bit result), NZCV clear; r0 (0 for a void hook) and r4-r11
++ * as the hook left them.
+  *
+  * Fixed VAs, free between the code (ends c66bb000) and the data (c6800000), mapped by
+  * fw_entry_init (MAP_FIXED_NOREPLACE, so a clash stops the start instead of overlapping):
+  *   c66c0000  probe page, 64 KB (E5RT_PROBES, e5rt-sim.c)
+- *   c66d0000  FW_ENTRY_STACK, 64 KB, grows down from c66e0000
++ *   c66d0000  FW_ENTRY_GUARD, one PROT_NONE page: an entry stack overflow faults here
++ *   c66d1000  FW_ENTRY_STACK, 60 KB, grows down from c66e0000
+  *   c66e0000  HOOK_PAGE: the veneers, 32 slots of 128 bytes, read-only + exec once installed
+  *   c66e1000  HOOK_STACK, 60 KB, grows down from c66f0000 (an overflow faults on the veneer page)
+  *   c66f0000  MSG_TRACE_PAGE: the E5RT_MSG_TRACE trampoline (the firmware gets its address in r3)
+@@ -32,7 +34,8 @@
+ #define FW_ENTRY_H
+ #include <stdint.h>
+ 
+-#define FW_ENTRY_STACK	0xc66d0000
++#define FW_ENTRY_GUARD	0xc66d0000
++#define FW_ENTRY_STACK	0xc66d1000
+ #define FW_ENTRY_TOP	0xc66e0000
+ #define HOOK_PAGE	0xc66e0000
+ #define HOOK_SLOT	128
+@@ -51,8 +54,17 @@ static inline uint32_t fw_enter1(uint32_t fn, uint32_t a0) { return fw_entry(a0,
+ static inline uint32_t fw_enter2(uint32_t fn, uint32_t a0, uint32_t a1) { return fw_entry(a0, a1, 0, 0, fn, 0, 0); }
+ static inline uint32_t fw_enter3(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2) { return fw_entry(a0, a1, a2, 0, fn, 0, 0); }
+ 
++/* fw_entry calls it, when set, after every C -> firmware call returns (nested ones too), with fn, on
++ * the C caller's stack, the result kept: the replay's observers (e72rr.c). NULL otherwise. */
++extern void (*fw_entry_observer)(uint32_t fn);
++
+ /* maps the entry stack, the veneer page and the hook stack: before any patch or firmware call */
+ void fw_entry_init(void);
++/* the veneers' state: [0] hooks active, [1] firmware sp of the outermost, [2] the firmware lr
++ * (return address of the hooked call) of the latest hook */
++extern uint32_t hook_ctl[4];
++/* for diagnostics in a hook: the firmware code that called it (a C caller: its return address) */
++#define FW_HOOK_CALLER() (hook_ctl[0] ? hook_ctl[2] : (uint32_t)(uintptr_t)__builtin_return_address(0))
+ /* veneer page read-only + exec: after the last isi_hook_redirect */
+ void fw_entry_seal(void);
+ 
+diff --git a/linux/e5-cell/sim/kasumi_runtime.c b/linux/e5-cell/sim/kasumi_runtime.c
+index 8218358..32d1b0c 100644
+--- a/linux/e5-cell/sim/kasumi_runtime.c
++++ b/linux/e5-cell/sim/kasumi_runtime.c
+@@ -15,6 +15,7 @@
+ #include <string.h>
+ #include "thumb_redirect.h"
+ #include "fw_entry.h"
++#include "e72rr.h"
+ #include "kasumi_runtime.h"
+ 
+ /* run fn(args[0..nargs-1]) on another stack (8-byte aligned top); args beyond 4 are passed on it */
+@@ -58,7 +59,7 @@ static unsigned stack_depth(void *fn,const uint32_t *args,unsigned nargs){
+ 	unsigned i=0;while(i<4096 && probe_stack[i]==0x5a5aa5a5){i++;}
+ 	return (4096-i)*4;
+ }
+-static void invalid(void){fprintf(stderr,"invalid KASUMI f8 batch\n");_Exit(1);}
++static void invalid(void){fprintf(stderr,"invalid KASUMI f8 batch\n");e72rr_end(RR_END_EXIT,1);_Exit(1);}
+ static int private_range(uint32_t address,uint32_t size){
+ 	return (address>=0xc6800000 && size<=0x280000 && address-0xc6800000<=0x280000-size) ||	/* data */
+ 		(address>=0xc6b00000 && size<=0x10000 && address-0xc6b00000<=0x10000-size) ||	/* secure pool */
+@@ -125,10 +126,12 @@ static void thumb_bl(uint32_t site,uint32_t target){
+    above stay on call_on_stack: a private stack, the same in every run) */
+ static void *allocate(unsigned size){return (void *)(uintptr_t)fw_enter1(FW(0xc63c646d, E72_FW_ALLOCATE),size);}
+ static void release(void *p){fw_enter1(FW(0xc63c69bf, E72_FW_RELEASE),(uintptr_t)p);}
++/* e72-linux: the recorder writes its END (e72rr.h) */
++static _Noreturn void unsupported(const char *what){fprintf(stderr,"unsupported %s\n",what);e72rr_end(RR_END_EXIT,1);_Exit(1);}
+ void isi_kasumi_patches(void){
+-	if(*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)!=0xd30a || *(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)!=0xd30b){fprintf(stderr,"unsupported KASUMI selectors\n");_Exit(1);}
++	if(*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)!=0xd30a || *(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)!=0xd30b){unsupported("KASUMI selectors");}
+ 	static const unsigned char batch_entry[]={0xff,0xb5,0x84,0xb0,0x00,0x24,0x00,0x28,0x05,0x46,0xa4,0x46};
+-	if(memcmp((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),batch_entry,sizeof(batch_entry))){fprintf(stderr,"unsupported KASUMI f8 batch\n");_Exit(1);}
++	if(memcmp((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),batch_entry,sizeof(batch_entry))){unsupported("KASUMI f8 batch");}
+ 	*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)=0x46c0;
+ 	*(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)=0x46c0;
+ #ifdef E72_FW091004
+@@ -136,11 +139,11 @@ void isi_kasumi_patches(void){
+ 	 * hardware path (semaphore 3 + crypto engine; in the runtime it spins on the semaphore until
+ 	 * SIGALRM, phone 2026-12-04), longer ones the firmware's own software path c665d736 (key
+ 	 * schedule c665d3f2 + cipher c665d37e only). NOP the blo at c665ccbc: always software. */
+-	if(*(uint16_t *)0xc665ccbcu!=0xd308){fprintf(stderr,"unsupported GEA selector\n");_Exit(1);}
++	if(*(uint16_t *)0xc665ccbcu!=0xd308){unsupported("GEA selector");}
+ 	*(uint16_t *)0xc665ccbcu=0x46c0;
+ #endif
+ 	static const unsigned char bl9[]={0x00,0xf0,0xf9,0xfc},bl8[]={0x00,0xf0,0x0e,0xfd};	/* bl c6655f12 / bl c6655e58 */
+-	if(memcmp((void *)FW(0xc665551c, E72_KASUMI_BL9_SITE),bl9,4) || memcmp((void *)FW(0xc6655438, E72_KASUMI_BL8_SITE),bl8,4)){fprintf(stderr,"unsupported KASUMI software calls\n");_Exit(1);}
++	if(memcmp((void *)FW(0xc665551c, E72_KASUMI_BL9_SITE),bl9,4) || memcmp((void *)FW(0xc6655438, E72_KASUMI_BL8_SITE),bl8,4)){unsupported("KASUMI software calls");}
+ 	isi_thumb_redirect((void *)FW(0xc6655524, E72_KASUMI_HW_BLOCK9),(uintptr_t)f9_soft);thumb_bl(FW(0xc665551c, E72_KASUMI_BL9_SITE),FW(0xc6655524, E72_KASUMI_HW_BLOCK9));	/* veneers in the dead hardware blocks */
+ 	isi_thumb_redirect((void *)FW(0xc6655440, E72_KASUMI_HW_BLOCK8),(uintptr_t)f8_soft);thumb_bl(FW(0xc6655438, E72_KASUMI_BL8_SITE),FW(0xc6655440, E72_KASUMI_HW_BLOCK8));
+ 	isi_thumb_redirect((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),(uintptr_t)f8_batch_private);
+diff --git a/linux/e5-cell/sim/os_timer_runtime.c b/linux/e5-cell/sim/os_timer_runtime.c
+index f778587..0530947 100644
+--- a/linux/e5-cell/sim/os_timer_runtime.c
++++ b/linux/e5-cell/sim/os_timer_runtime.c
+@@ -21,6 +21,7 @@
+ #include <poll.h>
+ #include "thumb_redirect.h"
+ #include "fw_entry.h"
++#include "e72rr.h"
+ #include "os_timer_runtime.h"
+ 
+ #define POOL 240u		/* copied timer pool slots */
+@@ -48,18 +49,20 @@ static struct os_timer timers[POOL];
+ static uint64_t now,baseline,sequence;
+ static int live_clock,trace,offline;
+ void isi_os_timer_offline(void){offline=1;}
+-static void sync_clock(void);
+-static _Noreturn void invalid(const char *reason){fprintf(stderr,"os timer: %s\n",reason);_exit(123);}
++static void sync_clock(unsigned int site);
++static _Noreturn void invalid(const char *reason){fprintf(stderr,"os timer: %s\n",reason);e72rr_end(RR_END_EXIT,123);_exit(123);}
+ 
+-static uint32_t remaining(uint32_t handle){
+-	sync_clock();
++static uint32_t left(unsigned int site,uint32_t handle){
++	sync_clock(site);
+ 	handle&=65535;
+ 	if(handle>=POOL){invalid("invalid handle");}
+ 	return timers[handle].active && timers[handle].deadline>now ? timers[handle].deadline-now : 0;
+ }
+ 
++static uint32_t remaining(uint32_t handle){return left(RR_S_CLK_OS_REMAINING,handle);}
++
+ static uint32_t create(uint32_t delay,uint32_t callback,uint32_t arg){
+-	sync_clock();
++	sync_clock(RR_S_CLK_OS_CREATE);
+ 	if(callback<CODE_LO || callback>=CODE_HI){invalid("invalid callback");}
+ 	for(unsigned i=0;i<POOL;i++){
+ 		if(!timers[i].active){
+@@ -73,23 +76,25 @@ static uint32_t create(uint32_t delay,uint32_t callback,uint32_t arg){
+ static uint32_t cancel(uint32_t handle){
+ 	handle&=65535;
+ 	if(handle>=POOL || !timers[handle].active){invalid("cancel inactive handle");}
+-	uint32_t value=remaining(handle);timers[handle].active=0;return value;
++	uint32_t value=left(RR_S_CLK_OS_CANCEL,handle);timers[handle].active=0;return value;
+ }
+ 
+ static uint32_t next_remaining(void){
+-	sync_clock();
++	sync_clock(RR_S_CLK_OS_NEXT);
+ 	uint64_t earliest=UINT64_MAX;
+ 	for(unsigned i=0;i<POOL;i++){if(timers[i].active && timers[i].deadline<earliest){earliest=timers[i].deadline;}}
+ 	uint64_t value=earliest==UINT64_MAX || earliest<=now ? 0 : earliest-now;
+ 	return value>UINT32_MAX ? UINT32_MAX : value;
+ }
+ 
+-static uint32_t elapsed(void){sync_clock();return (now-baseline)/5000;}
+-static void rebase(void){sync_clock();baseline=now;}
+-static void sync_clock(void){
++static uint32_t elapsed(void){sync_clock(RR_S_CLK_OS_ELAPSED);return (now-baseline)/5000;}
++static void rebase(void){sync_clock(RR_S_CLK_OS_REBASE);baseline=now;}
++/* e72-linux: every read is recorded by call site (e72rr.h): deadlines, fire order and the values
++   the timer API returns to the firmware come from here */
++static void sync_clock(unsigned int site){
+ 	if(live_clock){
+-		struct timespec time;if(clock_gettime(CLOCK_MONOTONIC,&time)){invalid("monotonic clock");}
+-		now=(uint64_t)time.tv_sec*1000000+time.tv_nsec/1000;
++		uint64_t time;if(e72rr_clock(site,&time)){invalid("monotonic clock");}
++		now=time;
+ 	}
+ }
+ 
+@@ -137,13 +142,13 @@ static unsigned adopt(void){
+ static const unsigned char *os_entry(unsigned id){return (const unsigned char *)(uintptr_t)(OS_TABLE+id*28);}
+ 
+ void isi_os_timer_patches(void){
+-	const uintptr_t entries[][2]={
+-		{FW(0xc63bb89c, E72_TIMER_CREATE),(uintptr_t)create},{FW(0xc63bb954, E72_TIMER_CANCEL),(uintptr_t)cancel},
+-		{FW(0xc63bba60, E72_TIMER_REMAINING),(uintptr_t)remaining},{FW(0xc63bbb9e, E72_TIMER_NEXT_REMAINING),(uintptr_t)next_remaining},
+-		{FW(0xc63ba434, E72_OS_ELAPSED),(uintptr_t)elapsed},{FW(0xc63bb852, E72_OS_REBASE),(uintptr_t)rebase},
++	const uintptr_t entries[][3]={
++		{FW(0xc63bb89c, E72_TIMER_CREATE),(uintptr_t)create,0},{FW(0xc63bb954, E72_TIMER_CANCEL),(uintptr_t)cancel,0},
++		{FW(0xc63bba60, E72_TIMER_REMAINING),(uintptr_t)remaining,0},{FW(0xc63bbb9e, E72_TIMER_NEXT_REMAINING),(uintptr_t)next_remaining,0},
++		{FW(0xc63ba434, E72_OS_ELAPSED),(uintptr_t)elapsed,0},{FW(0xc63bb852, E72_OS_REBASE),(uintptr_t)rebase,ISI_HOOK_VOID},
+ 	};
+ 	/* e72-linux: all read the clock (glibc clock_gettime): veneers onto the private hook stack */
+-	for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);i++){isi_hook_redirect((void *)entries[i][0],entries[i][1],0);}
++	for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);i++){isi_hook_redirect((void *)entries[i][0],entries[i][1],entries[i][2]);}
+ }
+ 
+ int isi_os_timer_selftest(void){
+@@ -182,7 +187,7 @@ int isi_os_timer_selftest(void){
+ void isi_os_timer_attach(void){
+ 	for(unsigned i=0;i<POOL;i++){if(timers[i].active){invalid("attach with active adapter timers");}}
+ 	const char *t=getenv("E5RT_OS_TRACE");trace=t && !strcmp(t,"1");
+-	live_clock=1;sync_clock();baseline=now;unsigned copied=adopt();
++	live_clock=1;sync_clock(RR_S_CLK_OS_ATTACH);baseline=now;unsigned copied=adopt();
+ 	uint32_t config=*(uint32_t *)(uintptr_t)(SCHEDULER+0x20);
+ 	if(config<CODE_LO || config>CODE_HI-48*16 || *(uint32_t *)(uintptr_t)(config+ENERGY_TASK*16)!=FW(0xc6329389, E72_TASK28_ENTRY) || *(uint32_t *)(uintptr_t)(config+WATCHDOG_TASK*16)!=FW(0xc63ca065, E72_TASK26_ENTRY) || *(uint32_t *)(uintptr_t)(config+DSP_WATCHDOG_TASK*16)!=FW(0xc63c8b75, E72_TASK34_ENTRY)){invalid("unsupported task ownership");}
+ 	unsigned energy=0,watchdogs=0;
+@@ -204,6 +209,20 @@ void isi_os_timer_dump(void){
+ 	printf("\n");
+ }
+ 
++/* e72-linux: the replay's checkpoint CRC (e72rr.h): active adapter timers, the clock state, the
++   firmware's OS timer id owners and states */
++uint32_t isi_os_timer_checkpoint(uint32_t crc){
++	const uint32_t state[6]={(uint32_t)now,(uint32_t)(now>>32),(uint32_t)baseline,(uint32_t)(baseline>>32),(uint32_t)sequence,(uint32_t)(sequence>>32)};
++	crc=e72rr_crc32(crc,state,sizeof(state));
++	for(unsigned i=0;i<POOL;i++){
++		if(!timers[i].active){continue;}
++		const uint32_t t[7]={i,(uint32_t)timers[i].deadline,(uint32_t)(timers[i].deadline>>32),(uint32_t)timers[i].serial,(uint32_t)(timers[i].serial>>32),timers[i].callback,timers[i].arg};
++		crc=e72rr_crc32(crc,t,sizeof(t));
++	}
++	for(unsigned i=0;i<IDS;i++){crc=e72rr_crc32(crc,os_entry(i)+16,3);}
++	return crc;
++}
++
+ unsigned int isi_os_timer_service(void){
+ 	if(!live_clock){return 0;}
+ 	for(unsigned i=0;i<IDS;i++){
+@@ -214,7 +233,7 @@ unsigned int isi_os_timer_service(void){
+ 	if(offline && os_entry(DSP_WATCHDOG_ID)[18]==2){fw_enter1(OS_STOP,DSP_WATCHDOG_ID);}
+ 	unsigned fired=0;
+ 	for(int selected;fired<64;fired++){
+-		sync_clock();
++		sync_clock(RR_S_CLK_OS_SERVICE);
+ 		if((selected=earliest_due(now))<0){break;}
+ 		struct os_timer timer=timers[selected];timers[selected].active=0;
+ 		if(trace){fprintf(stderr,"os timer fire: slot %d callback %08x arg %x at +%llu ms\n",selected,timer.callback,timer.arg,(unsigned long long)(now-baseline)/1000);}
+@@ -229,7 +248,7 @@ int isi_os_timer_live_selftest(void){
+ 	fw_enter2(OS_START,ENERGY_ID,1);
+ 	fw_enter2(OS_START,TEST_ID,1);
+ 	uint64_t started=now;unsigned fired=0;
+-	while(now-started<100000 && *state!=3){poll(NULL,0,1);fired+=isi_os_timer_service();sync_clock();}
++	while(now-started<100000 && *state!=3){poll(NULL,0,1);fired+=isi_os_timer_service();sync_clock(RR_S_CLK_OS_SELFTEST);}
+ 	unsigned energy_state=os_entry(ENERGY_ID)[18];
+ 	if(!fired || *state!=3 || now-started<4000 || energy_state==2){fprintf(stderr,"os clock selftest: fired=%u state=%u elapsed=%llu energy_state=%u\n",fired,*state,(unsigned long long)(now-started),energy_state);return 1;}
+ 	puts("native live os clock: linux ownership handoff and original real-time expiry passed");return 0;
+diff --git a/linux/e5-cell/sim/os_timer_runtime.h b/linux/e5-cell/sim/os_timer_runtime.h
+index 9f1b93e..a343326 100644
+--- a/linux/e5-cell/sim/os_timer_runtime.h
++++ b/linux/e5-cell/sim/os_timer_runtime.h
+@@ -2,6 +2,7 @@
+ #ifndef RYISI_OS_TIMER_RUNTIME_H
+ #define RYISI_OS_TIMER_RUNTIME_H
+ #include "fwsel.h"	/* E5 / E72 firmware addresses: FW(e5, e72) */
++#include <stdint.h>
+ 
+ void isi_os_timer_patches(void);
+ int isi_os_timer_selftest(void);
+@@ -10,5 +11,6 @@ unsigned int isi_os_timer_service(void);
+ void isi_os_timer_dump(void);
+ void isi_os_timer_offline(void);
+ int isi_os_timer_live_selftest(void);
++uint32_t isi_os_timer_checkpoint(uint32_t crc);	/* e72-linux: the replay's checkpoint CRC (e72rr.h) */
+ 
+ #endif
+diff --git a/linux/e5-cell/sim/sim_runtime.c b/linux/e5-cell/sim/sim_runtime.c
+index 76a7239..7bc3684 100644
+--- a/linux/e5-cell/sim/sim_runtime.c
++++ b/linux/e5-cell/sim/sim_runtime.c
+@@ -22,6 +22,7 @@
+ #include "thumb_mmio.h"
+ #include "thumb_redirect.h"
+ #include "fw_entry.h"
++#include "e72rr.h"
+ 
+ static int device=-1;
+ static uint32_t handlers[6],enabled,sim_owner,sim_transaction,completion_event,fsm_event;
+@@ -43,12 +44,14 @@ static struct{
+ 	int tx_event,rx_event;
+ 	unsigned int voltage_count;uint32_t voltage_values[4];
+ } peer;
+-static _Noreturn void fatal(const char *what){fprintf(stderr,"SIM: %s, errno=%d\n",what,errno);_exit(122);}
++static _Noreturn void fatal(const char *what){fprintf(stderr,"SIM: %s, errno=%d\n",what,errno);e72rr_end(RR_END_EXIT,122);_exit(122);}
+ int isi_sim_active(void){return device!=-1;}
+-static uint64_t now_us(void){
+-	struct timespec time;
+-	if(clock_gettime(CLOCK_MONOTONIC,&time)){fatal("clock");}
+-	return (uint64_t)time.tv_sec*1000000+time.tv_nsec/1000;
++/* e72-linux: every read is recorded by call site (e72rr.h): the counters and the HAL timers the
++   firmware sees come from here */
++static uint64_t now_us(unsigned int site){
++	uint64_t time;
++	if(e72rr_clock(site,&time)){fatal("clock");}
++	return time;
+ }
+ 
+ static uint64_t clock_epoch;
+@@ -62,15 +65,17 @@ static void counter(uint64_t time){
+ }
+ static void delay(uint32_t microseconds){
+ 	if(microseconds>1000000){fatal("invalid delay");}
+-	uint64_t end=now_us()+microseconds;
+-	uint64_t time;
+-	do{time=now_us();counter(time);}while(time<end);
++	uint64_t end=now_us(RR_S_CLK_DELAY)+microseconds;
++	/* e72-linux: the firmware is blocked in here and only sees the first counter value (it may set
++	   clock_epoch) and the last one: those two reads are recorded, not the busy loop's */
++	uint64_t time=now_us(RR_S_CLK_DELAY_FIRST);counter(time);
++	if(time<end){if(e72rr_clock_until(RR_S_CLK_DELAY_END,end,&time)){fatal("clock");}counter(time);}
+ }
+ struct sim_timer{uint64_t deadline;uint32_t callback,period;};
+ static struct sim_timer timers[32];
+ static unsigned int timer_fires;
+ static void timer_report(void){
+-	fprintf(stderr,"SIM timers: fires=%u enabled=%02x now=%llu\n",timer_fires,enabled,(unsigned long long)now_us());
++	fprintf(stderr,"SIM timers: fires=%u enabled=%02x now=%llu\n",timer_fires,enabled,(unsigned long long)now_us(RR_S_CLK_SIM_DIAG));
+ 	for(unsigned int i=0;i<32;i++){
+ 		if(timers[i].deadline){fprintf(stderr,"SIM timer %u: callback=%08x period=%u deadline=%llu\n",i,timers[i].callback,timers[i].period,(unsigned long long)timers[i].deadline);}
+ 	}
+@@ -82,7 +87,7 @@ static uint64_t sim_timer_create(uint32_t callback,uint32_t repeat,uint32_t micr
+ 	if(!firmware_code(callback) || repeat>1 || !microseconds || microseconds>1000000){fatal("invalid HAL timer");}
+ 	for(unsigned int i=0;i<32;i++){
+ 		if(!timers[i].deadline){
+-			timers[i]=(struct sim_timer){now_us()+microseconds,callback,repeat ? microseconds : 0};
++			timers[i]=(struct sim_timer){now_us(RR_S_CLK_HAL_CREATE)+microseconds,callback,repeat ? microseconds : 0};
+ 			sim_event(3,callback,microseconds);
+ 			return (uint64_t)callback<<32|i;
+ 		}
+@@ -97,23 +102,23 @@ static uint32_t sim_timer_cancel(uint32_t handle){
+ }
+ static uint32_t sim_timer_remaining(uint32_t handle){
+ 	handle&=255;if(handle>=32){fatal("invalid HAL timer handle");}
+-	uint64_t now=now_us(),end=timers[handle].deadline;
++	uint64_t now=now_us(RR_S_CLK_HAL_REMAINING),end=timers[handle].deadline;
+ 	return end>now ? end-now : 0;
+ }
+ static void timer_service(void){
+-	uint64_t now=now_us();counter(now);
++	uint64_t now=now_us(RR_S_CLK_HAL_SERVICE);counter(now);
+ 	for(unsigned int i=0;i<32;i++){
+ 		struct sim_timer *timer=&timers[i];
+ 		if(timer->deadline && timer->deadline<=now){
+ 			uint32_t callback=timer->callback;
+ 			sim_event(4,timer->callback,0);
+-			timer->deadline=timer->period ? now+timer->period : 0;timer_fires++;fw_enter0(callback);now=now_us();counter(now);
++			timer->deadline=timer->period ? now+timer->period : 0;timer_fires++;fw_enter0(callback);now=now_us(RR_S_CLK_HAL_FIRED);counter(now);
+ 		}
+ 	}
+ }
+ 
+ static unsigned int timer_wait(void){
+-	uint64_t now=now_us(),wait=100000;
++	uint64_t now=now_us(RR_S_CLK_HAL_WAIT),wait=100000;
+ 	for(unsigned int i=0;i<32;i++){
+ 		if(timers[i].deadline){
+ 			uint64_t remaining=timers[i].deadline>now ? timers[i].deadline-now : 0;
+@@ -144,11 +149,11 @@ int isi_sim_open(const char *path,int embedded){
+ 		if(rx){unsigned int b,n=0;while(n<sizeof(peer.rx) && sscanf(rx+2*n,"%2x",&b)==1){peer.rx[n++]=b;}peer.rx_length=n;}
+ 		return 0;
+ 	}
+-	device=open(path,O_RDWR|O_NONBLOCK|O_CLOEXEC);
++	device=e72rr_open(RR_S_OPEN_SIM,path,O_RDWR|O_NONBLOCK|O_CLOEXEC);	/* e72-linux: recorded (e72rr.h) */
+ 	if(device<0){return -1;}
+ 	if(embedded){
+ 		struct isi_sim_adc probe={19,0};
+-		if(ioctl(device,ISI_SIM_ADC,&probe)!=-1 || errno!=EINVAL){close(device);device=-1;errno=EPROTONOSUPPORT;return -1;}
++		if(e72rr_ioctl(RR_S_SIM_PROBE,device,ISI_SIM_ADC,&probe)!=-1 || errno!=EINVAL){e72rr_close(device);device=-1;errno=EPROTONOSUPPORT;return -1;}
+ 	}
+ 	return 0;
+ }
+@@ -157,8 +162,9 @@ int isi_sim_map(void){
+ 	return mmap((void *)0xc6038000,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0)==MAP_FAILED ? -1 : 0;
+ }
+ 
+-static int reg_io(struct isi_sim_reg *request){
+-	if(device>=0){return ioctl(device,ISI_SIM_REG,request);}
++/* e72-linux: site = the recorder's call site; pc = the firmware instruction for RR_S_SIM_TRAP */
++static int reg_io(unsigned int site,uint32_t pc,struct isi_sim_reg *request){
++	if(device>=0){return site==RR_S_SIM_TRAP ? e72rr_sim_mmio(device,pc,request) : e72rr_ioctl(site,device,ISI_SIM_REG,request);}
+ 	if(request->offset>=48 || request->size>4 || !request->size){errno=EINVAL;return -1;}
+ 	if(request->write){
+ 		if(request->offset==0x20){
+@@ -179,8 +185,8 @@ static int reg_io(struct isi_sim_reg *request){
+ 	return 0;
+ }
+ 
+-static int pmic_io(struct isi_sim_pmic *request){
+-	if(device>=0){return ioctl(device,ISI_SIM_PMIC,request);}
++static int pmic_io(unsigned int site,struct isi_sim_pmic *request){
++	if(device>=0){return e72rr_ioctl(site,device,ISI_SIM_PMIC,request);}
+ 	/* embedded: reads are unrestricted, like the bridge (rapuyama_sim.c allowlists writes only) */
+ 	if(!(embedded_mode && !request->write && request->device>=1 && request->device<=2 && request->reg<0x20) && !((request->device==2 && (request->reg==3 || ((reset_mode || embedded_mode) && request->reg==1))) || (request->device==1 && (request->reg==0x1c || request->reg==0x1d || ((cycle_mode || embedded_mode) && request->reg==0x1e))))){errno=EPERM;return -1;}
+ 	if(request->write){
+@@ -196,15 +202,15 @@ static int pmic_io(struct isi_sim_pmic *request){
+ 
+ static uint32_t pmic_raw(uint32_t dev,uint32_t reg){
+ 	struct isi_sim_pmic request={dev,reg,0,0};
+-	if(pmic_io(&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x\n",dev,reg);fatal("PMIC read");}
++	if(pmic_io(reg==3 ? RR_S_PMIC_GAZOO_MASK : RR_S_PMIC_GAZOO_PENDING,&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x\n",dev,reg);fatal("PMIC read");}
+ 	return request.value&0xffff;
+ }
+ /* SIM-relevant firmware PMIC accesses for E5RT_SIM_TRACE: Gazoo pending/mask, SIM supply */
+ static int pmic_sim_reg(uint32_t dev,uint32_t reg){return (dev==2 && (reg==1 || reg==3)) || (dev==1 && reg>=0x1c && reg<=0x1e);}
+ static uint32_t pmic_read(uint32_t dev,uint32_t reg,uint32_t bits){
+ 	if(bits>15){fatal("invalid PMIC width");}
+-	struct isi_sim_pmic request={dev,reg,0,0};
+-	if(pmic_io(&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x caller=%p\n",dev,reg,__builtin_return_address(0));fatal("PMIC read");}
++	struct isi_sim_pmic request={dev,reg,0,0};	/* e72-linux: caller = the firmware's (the veneer's return address is ours) */
++	if(pmic_io(RR_S_PMIC_READ,&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x caller=%08x\n",dev,reg,FW_HOOK_CALLER());fatal("PMIC read");}
+ 	if(pmic_sim_reg(dev,reg)){sim_event(8,dev<<8|reg,request.value);}
+ 	return request.value&((1U<<(bits+1))-1);
+ }
+@@ -225,7 +231,7 @@ static uint32_t pmic_write(uint32_t dev,uint32_t reg,uint32_t bits,uint32_t valu
+ 	}
+ 	struct isi_sim_pmic request={dev,reg,value&((1U<<(bits+1))-1),1};
+ 	if(pmic_sim_reg(dev,reg)){sim_event(8,1U<<16|dev<<8|reg,request.value);}
+-	if(pmic_io(&request)){fprintf(stderr,"SIM PMIC write dev%u reg%02x value%04x caller=%p\n",dev,reg,value,__builtin_return_address(0));fatal("PMIC write");}
++	if(pmic_io(RR_S_PMIC_WRITE,&request)){fprintf(stderr,"SIM PMIC write dev%u reg%02x value%04x caller=%08x\n",dev,reg,value,FW_HOOK_CALLER());fatal("PMIC write");}
+ 	return 1;
+ }
+ static const unsigned char adc_channels[]={255,2,255,255,10,4,1,255,255,3,9,8,255,5,12,255,255,255,255,6,7,11,13,0,9,15,16,17,18};
+@@ -234,7 +240,7 @@ static uint32_t adc_read(uint32_t channel){
+ 	unsigned hardware=adc_channels[channel];
+ 	if(hardware==255){return 0;}
+ 	struct isi_sim_adc request={hardware,0};
+-	if(device>=0){if(ioctl(device,ISI_SIM_ADC,&request)){fatal("Linux ADC read");}}
++	if(device>=0){if(e72rr_ioctl(RR_S_ADC,device,ISI_SIM_ADC,&request)){fatal("Linux ADC read");}}
+ 	else{request.value=peer.adc[hardware];}
+ 	if(request.value>1023){fatal("invalid Linux ADC sample");}
+ 	return request.value;
+@@ -253,7 +259,7 @@ static uint32_t irq_register(uint32_t number,uint32_t handler){
+ 	if(!((handler>=0xc6300000 && handler<FW(0xc66ae000, E72_CODE_END)) || (handler>=0xc60f0000 && handler<FW(0xc60f0db8, E72_SIM_PATCH_END)))){fatal("invalid IRQ callback");}
+ 	handlers[index]=handler;return 0;
+ }
+-static void irq_control(uint32_t number,int enable){
++static void irq_site(unsigned int site,uint32_t number,int enable){
+ 
+ 	if(mdi_irq(number)){return;}
+ 	unsigned int index=irq_index(number);
+@@ -261,12 +267,13 @@ static void irq_control(uint32_t number,int enable){
+ 	sim_event(2,number,enable);
+ 	if(device>=0){
+ 		struct isi_sim_irq request={number,enable};
+-		if(ioctl(device,ISI_SIM_IRQ,&request)){fatal("IRQ control");}
++		if(e72rr_ioctl(site,device,ISI_SIM_IRQ,&request)){fatal("IRQ control");}
+ 	}else if(enable){
+ 		if(number==0xb6 && peer.tx_count+1==peer.tx_length && !peer.tx_event){peer.pending|=1U<<index;peer.tx_event=1;}
+ 		if(number==0xb4 && peer.tx_count==peer.tx_length && peer.rx_count<peer.rx_length){peer.pending|=1U<<index;peer.rx_event=1;}
+ 	}
+ }
++static void irq_control(uint32_t number,int enable){irq_site(RR_S_IRQ,number,enable);}
+ static void irq_enable(uint32_t number){irq_control(number,1);}
+ static void irq_disable(uint32_t number){irq_control(number,0);}
+ 
+@@ -286,10 +293,10 @@ void isi_sim_patches(void){
+ 	patch(FW(0xc63ec534, E72_ADC_READ),(uintptr_t)adc_read,0);
+ 	patch(FW(0xc63ec6b0, E72_PMIC_READ),(uintptr_t)pmic_read,0);patch(FW(0xc63ec64a, E72_PMIC_WRITE),(uintptr_t)pmic_write,0);
+ 	patch(FW(0xc63ebf44, E72_HOST_IRQ_BIND),(uintptr_t)sim_irq_bind,0);
+-	patch(FW(0xc63d83e8, E72_IRQ_REGISTER),(uintptr_t)irq_register,0);patch(FW(0xc63d8442, E72_IRQ_ENABLE),(uintptr_t)irq_enable,0);patch(FW(0xc63d8460, E72_IRQ_DISABLE),(uintptr_t)irq_disable,0);	/* E5: enable writes INTC +0xc, disable +0x10 */
+-	patch(FW(0xc63d7ace, E72_DELAY),(uintptr_t)delay,0);
++	patch(FW(0xc63d83e8, E72_IRQ_REGISTER),(uintptr_t)irq_register,0);patch(FW(0xc63d8442, E72_IRQ_ENABLE),(uintptr_t)irq_enable,ISI_HOOK_VOID);patch(FW(0xc63d8460, E72_IRQ_DISABLE),(uintptr_t)irq_disable,ISI_HOOK_VOID);	/* E5: enable writes INTC +0xc, disable +0x10 */
++	patch(FW(0xc63d7ace, E72_DELAY),(uintptr_t)delay,ISI_HOOK_VOID);
+ 	patch(FW(0xc63d6ec0, E72_SIM_TIMER_CREATE),(uintptr_t)sim_timer_create,ISI_HOOK_R1);patch(FW(0xc63d6fba, E72_SIM_TIMER_CANCEL),(uintptr_t)sim_timer_cancel,0);patch(FW(0xc63d7084, E72_SIM_TIMER_REMAINING),(uintptr_t)sim_timer_remaining,0);	/* create: r0:r1 */
+-	if(!embedded_mode){patch(FW(0xc638bfa0, E72_SIM_OWNER_DONE),(uintptr_t)owner_complete,0);patch(FW(0xc638c270, E72_SIM_TXN_DONE),(uintptr_t)transaction_complete,0);}
++	if(!embedded_mode){patch(FW(0xc638bfa0, E72_SIM_OWNER_DONE),(uintptr_t)owner_complete,ISI_HOOK_VOID);patch(FW(0xc638c270, E72_SIM_TXN_DONE),(uintptr_t)transaction_complete,ISI_HOOK_VOID);}
+ }
+ 
+ /* E5RT_SIM_TRACE=1: card traffic summary, no data bytes (IMSI, RAND/AUTN stay out of logs):
+@@ -304,7 +311,7 @@ static struct{int open,tx;unsigned int len,seen;uint8_t head[5],tail[2];uint32_t
+ static void sim_event(uint8_t kind,uint32_t value,uint32_t len){
+ 	if(!apdu_trace || runs_head-runs_tail>=256){return;}
+ 	typeof(runs[0]) *r=&runs[runs_head%256];
+-	r->kind=kind;r->value=value;r->len=len;r->ms=(uint32_t)(now_us()/1000);
++	r->kind=kind;r->value=value;r->len=len;r->ms=(uint32_t)(now_us(RR_S_CLK_SIM_EVENT)/1000);
+ 	runs_head++;
+ }
+ static void run_close(void){
+@@ -317,7 +324,7 @@ static void run_close(void){
+ }
+ static void run_byte(int tx,uint8_t byte){
+ 	if(run.open && run.tx!=tx){run_close();}
+-	if(!run.open){run.open=1;run.tx=tx;run.len=0;run.ms=(uint32_t)(now_us()/1000);}
++	if(!run.open){run.open=1;run.tx=tx;run.len=0;run.ms=(uint32_t)(now_us(RR_S_CLK_SIM_EVENT)/1000);}
+ 	if(run.len<5){run.head[run.len]=byte;}
+ 	run.tail[0]=run.tail[1];run.tail[1]=byte;run.len++;
+ }
+@@ -329,7 +336,7 @@ static void apdu_trace_flush(void){
+ 	run.seen=run.len;
+ 	if(embedded_context && word(embedded_context+0x30)!=traced_state){
+ 		traced_state=word(embedded_context+0x30);
+-		fprintf(stderr,"sim %u state %u (+40 %u +44 %u +4c %u +50 %u)\n",(uint32_t)(now_us()/1000),traced_state,
++		fprintf(stderr,"sim %u state %u (+40 %u +44 %u +4c %u +50 %u)\n",(uint32_t)(now_us(RR_S_CLK_SIM_EVENT)/1000),traced_state,
+ 			word(embedded_context+0x40),word(embedded_context+0x44),word(embedded_context+0x4c),word(embedded_context+0x50));
+ 	}
+ 	while(runs_tail!=runs_head){
+@@ -368,7 +375,7 @@ int isi_sim_fault(siginfo_t *info,void *context){
+ 	if(!isi_thumb_mmio(*(uint16_t *)pc,regs,&access) || access.address!=address){fatal("unsupported MMIO instruction");}
+ 	struct isi_sim_reg request={access.address-0xc6038300,access.size,access.value,access.write};
+ 	last_pc=pc;access_count++;last_access=request;
+-	if(reg_io(&request)){
++	if(reg_io(RR_S_SIM_TRAP,pc,&request)){
+ 		fprintf(stderr,"SIM MMIO: pc=%08x offset=%02x size=%u write=%u value=%08x\n",pc,request.offset,request.size,request.write,request.value);
+ 		fatal("register transfer");
+ 	}
+@@ -387,7 +394,7 @@ static void hardware_snapshot(const char *stage){
+ 	const uint32_t offsets[]={4,8,0xc,0x10,0x14,0x28};
+ 	for(unsigned int i=0;i<sizeof(offsets)/sizeof(offsets[0]);i++){
+ 		struct isi_sim_reg request={offsets[i],offsets[i]==0x28 ? 2 : 4,0,0};
+-		if(reg_io(&request)){fatal("diagnostic register read");}
++		if(reg_io(RR_S_REG_DIAG,0,&request)){fatal("diagnostic register read");}
+ 		fprintf(stderr," %02x=%08x",request.offset,request.value);
+ 	}
+ 	fprintf(stderr," pmic1.1c=%04x pmic1.1d=%04x pmic2.1=%04x pmic2.3=%04x enabled=%02x\n",pmic_read(1,0x1c,15),pmic_read(1,0x1d,15),pmic_read(2,1,15),pmic_read(2,3,15),enabled);
+@@ -401,8 +408,8 @@ static unsigned int traced;
+ static void trace_event(uint32_t what){
+ 	if(traced==sizeof(trace)/sizeof(trace[0])){return;}
+ 	struct isi_sim_reg request={0x28,2,0,0};
+-	if(device>=0 && reg_io(&request)){fatal("trace FIFO read");}
+-	trace[traced++]=(typeof(trace[0])){(uint32_t)now_us(),what,request.value};
++	if(device>=0 && reg_io(RR_S_REG_TRACE,0,&request)){fatal("trace FIFO read");}
++	trace[traced++]=(typeof(trace[0])){(uint32_t)now_us(RR_S_CLK_SIM_TRACE),what,request.value};
+ }
+ 
+ /* PMIC (Gazoo) SIM interrupts, as the firmware dispatcher c63ec9d2 does it: id 13..15 = mask bit
+@@ -428,7 +435,7 @@ static int rx_batch_ready(uint32_t context){
+ 	uint32_t batch=word(context+0x50),depth=word(context+0x74);
+ 	if(!(enabled&(1U<<3)) || !batch || depth!=32 || batch>=depth){return 0;}
+ 	struct isi_sim_reg request={0x28,2,0,0};
+-	if(reg_io(&request)){fatal("RX FIFO read");}
++	if(reg_io(RR_S_REG_RX_BATCH,0,&request)){fatal("RX FIFO read");}
+ 	uint32_t producer=request.value&255,consumer=(request.value>>8)&255;
+ 	if(producer>=depth || consumer>=depth){return 0;}
+ 	return ((producer-consumer)&(depth-1))>=batch;
+@@ -456,7 +463,7 @@ void isi_sim_service(void){
+ 	if(device<0 || word(embedded_context+0x30)!=1){gazoo_service();}
+ 	uint32_t pending=0;
+ 	if(device>=0){
+-		ssize_t count=read(device,&pending,4);
++		ssize_t count=e72rr_read(RR_S_SIM_READ,device,&pending,4);
+ 		if(count<0 && errno!=EAGAIN && errno!=EINTR){fatal("embedded IRQ read");}
+ 		if(count>=0 && count!=4){fatal("embedded IRQ size");}
+ 		if(word(embedded_context+0x30)==1 && rx_batch_ready(embedded_context)){pending|=1U<<3;}
+@@ -465,10 +472,19 @@ void isi_sim_service(void){
+ 		if((pending&enabled&(1U<<i)) && handlers[i]){
+ 			sim_event(5,i,pending);
+ 			fw_enter0(handlers[i]);
+-			if(enabled&(1U<<i)){irq_control(0xb1+i,1);}
++			if(enabled&(1U<<i)){irq_site(RR_S_IRQ_REENABLE,0xb1+i,1);}
+ 		}
+ 	}
+ }
++/* e72-linux: the replay's checkpoint CRC (e72rr.h): HAL timers, IRQ handlers and mask */
++uint32_t isi_sim_checkpoint(uint32_t crc){
++	for(unsigned int i=0;i<32;i++){
++		const uint32_t t[4]={(uint32_t)timers[i].deadline,(uint32_t)(timers[i].deadline>>32),timers[i].callback,timers[i].period};
++		crc=e72rr_crc32(crc,t,sizeof(t));
++	}
++	crc=e72rr_crc32(crc,handlers,sizeof(handlers));
++	return e72rr_crc32(crc,&enabled,sizeof(enabled));
++}
+ 
+ int isi_sim_backend_selftest(void){
+ 	for(unsigned i=0;i<19;i++){peer.adc[i]=i*51;}
+@@ -501,8 +517,8 @@ int isi_sim_backend_selftest(void){
+ }
+ static void wait_transaction(uint32_t context,int reset){
+ 
+-	uint64_t end=now_us()+(device>=0 ? 3000000 : 10000000);
+-	while(word(context+0x30) && now_us()<end){
++	uint64_t end=now_us(RR_S_CLK_SIM_DIAG)+(device>=0 ? 3000000 : 10000000);
++	while(word(context+0x30) && now_us(RR_S_CLK_SIM_DIAG)<end){
+ 		timer_service();
+ 		if(gazoo_poll){gazoo_service();}
+ 		uint32_t pending=0;
+diff --git a/linux/e5-cell/sim/sim_runtime.h b/linux/e5-cell/sim/sim_runtime.h
+index 3262f89..c230ef9 100644
+--- a/linux/e5-cell/sim/sim_runtime.h
++++ b/linux/e5-cell/sim/sim_runtime.h
+@@ -4,6 +4,7 @@
+ #include "fwsel.h"	/* E5 / E72 firmware addresses: FW(e5, e72) */
+ 
+ #include <signal.h>
++#include <stdint.h>
+ 
+ int isi_sim_active(void);
+ int isi_sim_open(const char *device,int embedded);
+@@ -18,4 +19,5 @@ int isi_sim_fault(siginfo_t *info,void *context);
+ void isi_sim_patches(void);
+ void isi_sim_report(void);
+ int isi_sim_run(int reset,int cycle);
++uint32_t isi_sim_checkpoint(uint32_t crc);	/* e72-linux: the replay's checkpoint CRC (e72rr.h) */
+ #endif
+\ No newline at end of file
+diff --git a/linux/e5-cell/sim/thumb_redirect.h b/linux/e5-cell/sim/thumb_redirect.h
+index 4b8cca4..d5fd48f 100644
+--- a/linux/e5-cell/sim/thumb_redirect.h
++++ b/linux/e5-cell/sim/thumb_redirect.h
+@@ -15,7 +15,9 @@ static inline unsigned int isi_thumb_redirect(void *code,uint32_t target){
+ /* e72-linux: the same redirect through a generated veneer (e5rt-sim.c, see fw_entry.h) that runs
+  * target on the private hook stack and returns with r1-r3/r12 cleared: for hooks that read the
+  * clock, do I/O, call glibc or print. At most 4 arguments (they stay in r0-r3; a stack argument
+- * would be left behind on the firmware stack). ISI_HOOK_R1: target returns 64 bits in r0:r1. */
++ * would be left behind on the firmware stack). ISI_HOOK_R1: target returns 64 bits in r0:r1.
++ * ISI_HOOK_VOID: target returns nothing, the firmware gets r0 = 0 (not the hook's leftover). */
+ #define ISI_HOOK_R1 1u
++#define ISI_HOOK_VOID 2u
+ unsigned int isi_hook_redirect(void *code,uintptr_t target,unsigned int flags);
+ #endif
+\ No newline at end of file

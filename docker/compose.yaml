@@ -1,0 +1,29 @@
+# Linux for the Nokia E72, built in a container. Run it through ../build.sh (it sets
+# HOST_UID/HOST_GID and the paths), not directly.
+#
+# Paths outside the repository (relative paths are taken from this docker/ folder):
+#   E72_VAR      (default ../../var)     dl/ (download cache), work/ (build trees), out/ (results)
+#   E72_PRIVATE  (default ../../private) keys/ (.sis signing), fw/ (WL1251 fw+nvs): never in git
+#   E72_REPO     (default ../../ext/nokia-e72-linux)  the NathansLab/nokia-e72-linux port (read only)
+#   E72_KERNEL   (default ../../e72-kernel)  kernel sources (read only; out-of-tree build, O=/work/...)
+# ":z": the SELinux label (Fedora).
+name: e72-linux
+
+services:
+  build:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: e72-linux-build:latest
+    platform: linux/amd64
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    volumes:
+      - ${E72_VAR:-../../var}/dl:/dl:z
+      - ${E72_VAR:-../../var}/out:/out:z
+      - ${E72_VAR:-../../var}/work:/work:z
+      - ${E72_PRIVATE:-../../private}/keys:/keys:z
+      - ${E72_PRIVATE:-../../private}/fw:/fw:ro,z
+      - ${E72_REPO:-../../ext/nokia-e72-linux}:/e72:ro,z
+      - ${E72_KERNEL:-../../e72-kernel}:/kernel:ro,z
+      - ../scripts:/scripts:ro,z
+      - ..:/repo:ro,z

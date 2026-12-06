@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ScummVM
+Comment=classic point-and-click adventures
+Exec=e72-sdl scummvm
+Icon=image
+Categories=Game;
+X-E72-Trackpad=pointer

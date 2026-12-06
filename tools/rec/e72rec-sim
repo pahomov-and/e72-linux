@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""e72rec-sim: the SIM card traffic of an e72rt flight recording (host tool).
+
+usage: e72rec-sim <recording dir or rec.e72rr> [--apdu] [--from #N] [--to #N]
+
+Default: a summary without card bytes:
+  - every USIM AUTHENTICATE (00 88 .. 81, 3G context) reply checked for consistency: the reply carries
+    RES, CK, IK and Kc, and Kc = c3(CK, IK) = CK1^CK2^IK1^IK2 (3GPP TS 33.102). A mismatch means card
+    bytes were lost on the way to the firmware (the SIM RX FIFO overflowed, cell/0018);
+  - every card reply longer than 32 bytes checked for the overflow fingerprint: when the 32-byte FIFO
+    overflows, the newer byte overwrites the slot of a byte not yet read, so the firmware reads it twice,
+    32 positions apart. A run of SLOT_RUN or more consecutive positions with b[i] == b[i+32] (not all the
+    same value, which padding can be) flags the reply. Works for any SIM file read, not only AUTHENTICATE
+    (the old recordings lost bytes 34-41 of every 74-byte STATUS reply this way);
+  - the RX FIFO fill seen in the SIM controller's register 0x28 (consumer << 8 | producer, 32 bytes):
+    how often it was near full. Pointers wrap at 32, so an overflow itself is not visible here.
+--apdu prints the byte stream (T = to the card, R = from the card, contiguous runs per direction):
+PRIVATE (SIM file contents, authentication values); never paste it anywhere public.
+
+The bytes come from the recorded firmware accesses to the FIFO registers 0x20 (TX) and 0x24 (RX) through
+the MMIO trap (SIM_MMIO) and the bridge (SIM_IOCTL).
+"""
+import argparse
+import collections
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e72rr  # noqa: E402
+
+
+def parse_index(text, name):
+    if text is None:
+        return None
+    t = text[1:] if text.startswith('#') else text
+    if not t.isdigit():
+        raise SystemExit('e72rec-sim: %s %s: #<record number>' % (name, text))
+    return int(t)
+
+
+def scan(path, lo, hi):
+    """(runs, fill): runs = [direction, first record index, vt us, bytearray]; fill = [(pending, index, vt)]"""
+    src = e72rr.open_recording(path)
+    runs, fill, cur = [], [], None
+    for r in src.records():
+        if r.index is None:
+            continue
+        if lo is not None and r.index < lo:
+            continue
+        if hi is not None and r.index > hi:
+            break
+        k, f = r.name, r.f
+        reg = write = value = None
+        if k == 'SIM_MMIO':
+            reg, write, value = f[1], f[3], (f[4] if f[3] else f[7])
+        elif k == 'SIM_IOCTL' and f[0] == 0:
+            reg, write, value = f[1], f[4], (f[3] if f[4] else f[7])
+        if reg is None:
+            continue
+        if reg == 0x28 and not write:
+            p, c = value & 255, (value >> 8) & 255
+            if p < 32 and c < 32:
+                fill.append(((p - c) & 31, r.index, r.vt))
+            continue
+        if not ((reg == 0x20 and write) or (reg == 0x24 and not write)):
+            continue
+        d = 'T' if write else 'R'
+        if cur and cur[0] == d:
+            cur[3].append(value & 255)
+        else:
+            if cur:
+                runs.append(cur)
+            cur = [d, r.index, r.vt, bytearray([value & 255])]
+    if cur:
+        runs.append(cur)
+    return runs, fill
+
+
+SLOT_RUN = 4
+
+
+def slot_runs(runs):
+    """[(record index, vt, reply length, first position, run length)] for replies with the overflow fingerprint"""
+    out = []
+    for d, idx, vt, b in runs:
+        if d != 'R' or len(b) <= 32:
+            continue
+        run = best = start = 0
+        for i in range(len(b) - 32):
+            run = run + 1 if b[i] == b[i + 32] else 0
+            if run > best:
+                best, start = run, i - run + 1
+        if best >= SLOT_RUN and len(set(b[start:start + best])) > 1:
+            out.append((idx, vt, len(b), start, best))
+    return out
+
+
+def auth_checks(runs):
+    """the AUTHENTICATE replies (GET RESPONSE c0 db ...) after a 00 88 command"""
+    out, pending = [], None
+    for d, idx, vt, b in runs:
+        if d == 'T' and len(b) >= 5 and b[0] in (0x00, 0xa0) and b[1] == 0x88:
+            pending = b[3]
+        elif d == 'R' and pending is not None and len(b) > 2 and b[0] == 0xc0 and b[1] == 0xdb:
+            ctx, pending = pending, None
+            try:
+                q = 2
+                res = b[q + 1:q + 1 + b[q]]
+                q += 1 + b[q]
+                ck = b[q + 1:q + 17]
+                q += 17
+                ik = b[q + 1:q + 17]
+                q += 17
+                kc = b[q + 1:q + 9]
+                ok = len(res) >= 4 and len(ck) == 16 and len(ik) == 16 and len(kc) == 8
+            except IndexError:
+                ok = False
+            if not ok:
+                out.append((idx, vt, ctx, len(b), 'reply too short or malformed'))
+                continue
+            c3 = bytes(a ^ b2 ^ c ^ e for a, b2, c, e in zip(ck[:8], ck[8:], ik[:8], ik[8:]))
+            if c3 == bytes(kc):
+                out.append((idx, vt, ctx, len(b), 'OK (Kc = c3(CK, IK))'))
+            else:
+                bad = [i for i in range(len(b) - 32) if b[i] == b[i + 32]]
+                out.append((idx, vt, ctx, len(b), 'CORRUPTED (Kc != c3(CK, IK)); bytes equal to the one 32 '
+                            'later (same FIFO slot): %s' % (bad or 'none')))
+        elif d == 'R' and pending is not None and len(b) >= 2 and b[0] == 0x98:
+            out.append((idx, vt, pending, len(b), 'card refused (SW 98 %02x)' % b[1]))
+            pending = None
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('recording')
+    ap.add_argument('--apdu', action='store_true', help='print the card byte stream (private)')
+    ap.add_argument('--from', dest='lo')
+    ap.add_argument('--to', dest='hi')
+    a = ap.parse_args()
+    try:
+        runs, fill = scan(a.recording, parse_index(a.lo, '--from'), parse_index(a.hi, '--to'))
+    except (OSError, e72rr.FormatError) as e:
+        print('e72rec-sim: %s' % e, file=sys.stderr)
+        return 2
+    if a.apdu:
+        for d, idx, vt, b in runs:
+            print('%s #%d %.3f %s' % (d, idx, vt / 1e6, b.hex(' ')))
+        return 0
+    checks = auth_checks(runs)
+    print('AUTHENTICATE replies: %d' % len(checks))
+    for idx, vt, ctx, n, verdict in checks:
+        print('  #%d vt %.3f context %02x, %d bytes: %s' % (idx, vt / 1e6, ctx, n, verdict))
+    long_replies = sum(1 for d, _, _, b in runs if d == 'R' and len(b) > 32)
+    big = slot_runs(runs)
+    print('Card replies over 32 bytes: %d; with the FIFO overflow fingerprint: %d%s' % (
+        long_replies, len(big), ':' if big else ''))
+    for i, vt, n, start, best in big[:20]:
+        print('  #%d vt %.3f, %d bytes: bytes %d-%d equal the ones 32 later' % (i, vt / 1e6, n, start,
+                                                                            start + best - 1))
+    if len(big) > 20:
+        print('  ... %d more' % (len(big) - 20))
+    hist = collections.Counter(p for p, _, _ in fill)
+    near = [(p, i, vt) for p, i, vt in fill if p >= 24]
+    print('RX FIFO fill at 0x28 reads: %d reads, max %d of 31%s' % (
+        len(fill), max(hist) if hist else 0, '' if not near else ', %d at 24 or more:' % len(near)))
+    for p, i, vt in near[:20]:
+        print('  %d at #%d vt %.3f' % (p, i, vt / 1e6))
+    if len(near) > 20:
+        print('  ... %d more' % (len(near) - 20))
+    return 1 if big or any('CORRUPTED' in c[4] for c in checks) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

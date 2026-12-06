@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""e72rec-info: look into an e72rt flight recording (rec/NNN or a .e72rr file).
+
+usage: e72rec-info <recording dir | rec.e72rr>                       summary
+       e72rec-info <recording> --stats                                 per kind and site: count, bytes, SAME share
+       e72rec-info <recording> --timeline [--from WHEN] [--to WHEN] [--kinds LIST] [--every] [--offsets]
+                                          [--hex [--hex-max N]]
+
+summary: the header (every field), the images, the E5RT_* settings (paths and unknown values as
+<hidden>, as the boot script's meta.txt shows them), kernel, start time, records / bytes /
+iterations / virtual time span (the same numbers as the runtime's closing "recording closed" line
+and the replay's verdict), the END record, meta.txt. A file cut inside a record's payload (power
+loss): the record counts only for the replay, which decodes its fields and stops at its payload;
+the "cut" line and the closing "records" line of --stats/--timeline give the replay's count.
+
+timeline: one line per event: virtual time (the phone's CLOCK_MONOTONIC in seconds, the time base
+of every e72rt log line and of e72-replay --dump/--break; the value of the last CLK record, before
+the first one the recording's start time), iteration, record index #n (as the replay's divergence
+reports print them; --break '#n' stops there), and the event: MDI messages both
+ways (resource, objects, sequence, message id and name, channel, FN, slot and TN, length), ISI
+frames (resource, message id, length), DSP_GET/DSP_PUT/pool 2, SIM events (no card bytes), opens,
+setup snapshots, the end. WHEN: seconds (1234.567) or #<record>.
+  --kinds LIST   comma list of record kinds (MDI_READ, ISI_WRITE, ...) or groups: mdi, isi, dsp,
+                 sim, status, poll, clk, iter, ckpt, open, setup, end, all
+                 (default mdi,isi,dsp,sim,open,setup,end)
+  --every        also the uneventful records (EAGAIN reads, poll timeouts, unchanged MDI status)
+  --offsets      the file offset of each record (@hex, as in the divergence reports)
+  --hex          payload bytes (at most --hex-max per record, default 256). Kc of f0/14 is always
+                 zeroed; SIM FIFO values are fields and never shown. The output is then as private
+                 as the recording.
+"""
+import argparse
+import os
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import e72rr      # noqa: E402
+import e72dsp     # noqa: E402
+
+GROUPS = {
+    'mdi': (e72rr.MDI_READ, e72rr.MDI_WRITE), 'isi': (e72rr.ISI_READ, e72rr.ISI_WRITE),
+    'dsp': (e72rr.MDI_DSP_GET, e72rr.MDI_DSP_PUT, e72rr.POOL2_PREAD), 'sim': (e72rr.SIM_READ, e72rr.SIM_IOCTL, e72rr.SIM_MMIO),
+    'status': (e72rr.MDI_STATUS,), 'poll': (e72rr.POLL,), 'clk': (e72rr.CLK,), 'iter': (e72rr.ITER,), 'ckpt': (e72rr.CKPT,),
+    'open': (e72rr.OPEN,), 'setup': (e72rr.MDI_BUFFERS, e72rr.RAMDRIVES), 'end': (e72rr.END,),
+}
+DEFAULT_KINDS = 'mdi,isi,dsp,sim,open,setup,end'
+
+
+def kinds_of(text):
+    out = set()
+    for w in text.split(','):
+        w = w.strip()
+        if not w:
+            continue
+        if w.lower() == 'all':
+            out.update(e72rr.KINDS)
+        elif w.lower() in GROUPS:
+            out.update(GROUPS[w.lower()])
+        elif w.upper() in e72rr.KIND_NUM:
+            out.add(e72rr.KIND_NUM[w.upper()])
+        else:
+            raise ValueError('unknown kind or group "%s" (kinds: %s; groups: %s, all)' % (
+                w, ', '.join(v[0] for v in e72rr.KINDS.values()), ', '.join(GROUPS)))
+    return out
+
+
+def hexdump(data, limit, indent='        '):
+    out = []
+    for o in range(0, min(len(data), limit), 32):
+        out.append('%s%04x: %s' % (indent, o, ' '.join('%02x' % x for x in data[o:o + 32][:max(0, limit - o)])))
+    if len(data) > limit:
+        out.append('%s... %d more bytes (--hex-max)' % (indent, len(data) - limit))
+    return out
+
+
+def utc(ns):
+    t = ns / 1e9
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(t)) + '.%03d UTC' % (ns // 1000000 % 1000)
+
+
+def summary(rd, meta, path):
+    h = rd.header
+    size = os.path.getsize(rd.path)
+    print('recording     %s (%d bytes)' % (rd.path, size))
+    print('format        E72RR1 version %d, header %d bytes, flags %#x%s' % (
+        h.version, h.size, h.flags, ' (fake devices: an offline test, no phone I/O)' if h.fake else ''))
+    print('binary        .text crc %08x, %#x bytes (__executable_start..etext); glibc stack guard %08x' % (
+        h.text_crc, h.text_size, h.guard))
+    print('recorder      checkpoint every %d iterations, ring %d KB%s' % (
+        h.ckpt_every, h.ring >> 10, '' if not h.reserved else ', reserved %#x' % h.reserved))
+    print('start         %s (CLOCK_REALTIME); CLOCK_MONOTONIC %s s = the time base' % (utc(h.real_ns), e72rr.fmt_time(h.mono_ns // 1000)))
+    print('argv          %s' % ' '.join(h.argv))
+    print('E5RT_*        %s' % (' '.join(e72rr.shown_env(e) for e in h.env) or '(none)'))
+    for name, isize, crc in h.images:
+        print('image         %-14s %8d bytes, crc %08x' % (name, isize, crc))
+    print('kernel        %s' % h.uname)
+    if h.align:
+        print('alignment     at start: %s' % ' '.join(h.align.split()))
+    if h.tail:
+        print('header        %d bytes after the lists (not in format version 1)' % h.tail)
+    for _ in rd.records():
+        pass
+    reps = rd.same * 100 // rd.count if rd.count else 0
+    print('records       %d records (%d%% repeats), %d bytes, %d iterations%s' % (
+        rd.count, reps, rd.bytes, rd.iterations,
+        '; the replay counts %d (+ the record cut inside its payload, see "cut")' % rd.replay_count if rd.partial else ''))
+    if rd.first_clk is not None:
+        span = rd.last_clk - rd.first_clk
+        print('virtual time  %s .. %s s (%s s)' % (e72rr.fmt_time(rd.first_clk), e72rr.fmt_time(rd.last_clk), e72rr.fmt_time(span)))
+    if rd.end is not None:
+        r = rd.end
+        print('END           #%d it %d: %s%s' % (r.index, r.iter, e72rr.end_text(r),
+                                                '; asynchronous (a stop or the watchdog): the replay ends there'
+                                                if e72rr.end_async(r) else ''))
+        if r.n:
+            print('alignment     at end: %s' % ' '.join(r.payload.decode('utf-8', 'replace').split()))
+    else:
+        print('END           none: the file ends without an END record (power loss, a card that kept the ring full, '
+              'or still being written)')
+    if rd.error is not None:
+        print('CORRUPT       record #%d at file offset %#x: %s (the replay stops there with a divergence)' % rd.error)
+    elif rd.partial is not None:
+        i, off, k, st, n, have = rd.partial
+        print('cut           record #%d (%s %d/%s) at offset %#x: fields complete, %d of its %d payload bytes there; '
+              'the replay takes it and ends there, so it counts %d records' % (
+                  i, e72rr.KINDS[k][0], st, e72rr.SITES[st][1], off, have, n, rd.replay_count))
+    elif rd.truncated is not None:
+        print('cut           the file ends inside a record at offset %#x (%d bytes): the records before are valid' % (
+            rd.truncated, size - rd.truncated))
+    if meta:
+        print('meta.txt      %s' % os.path.join(os.path.dirname(os.path.abspath(rd.path)), 'meta.txt'))
+        for line in meta.get('lines', []):
+            if line.strip():
+                print('              %s' % line)
+    log = os.path.join(os.path.dirname(os.path.abspath(rd.path)), 'e72rt.log')
+    if os.path.exists(log):
+        print('e72rt.log     %d bytes' % os.path.getsize(log))
+    return 0 if rd.error is None else 1
+
+
+def stats(rd):
+    for _ in rd.records(stats=True):
+        pass
+    print('%-12s %-22s %10s %12s %10s %6s' % ('kind', 'site', 'records', 'bytes', 'same', 'same%'))
+    tot = [0, 0, 0]
+    bykind = {}
+    for (k, s), (c, b, same) in sorted(rd.kinds.items()):
+        print('%-12s %-22s %10d %12d %10d %5d%%' % (e72rr.KINDS[k][0], '%d/%s' % (s, e72rr.SITES[s][1]), c, b, same, same * 100 // c))
+        e = bykind.setdefault(k, [0, 0, 0])
+        for i, v in enumerate((c, b, same)):
+            e[i] += v
+            tot[i] += v
+    print()
+    for k, (c, b, same) in sorted(bykind.items()):
+        print('%-12s %-22s %10d %12d %10d %5d%%' % (e72rr.KINDS[k][0], 'all sites', c, b, same, same * 100 // c))
+    print('%-12s %-22s %10d %12d %10d %5d%%' % ('total', '', tot[0], tot[1], tot[2], tot[2] * 100 // tot[0] if tot[0] else 0))
+    print('%s%s' % (rd.count_text(), '' if rd.error is None else '; corrupt record #%d' % rd.error[0]))
+    return 0 if rd.error is None else 1
+
+
+def uneventful(r):
+    k = r.kind
+    if k in (e72rr.MDI_READ, e72rr.SIM_READ, e72rr.ISI_READ):
+        return r.ret < 0
+    if k == e72rr.POLL:
+        return r.ret == 0
+    if k == e72rr.MDI_STATUS:
+        return r.ret == 0 and not any(r.f[2:8])
+    return False
+
+
+def timeline(rd, a):
+    want = kinds_of(a.kinds)
+    start = e72rr.parse_when(a.start) if a.start else None
+    stop = e72rr.parse_when(a.stop) if a.stop else None
+    radio = e72dsp.RadioMapper()
+    hexmax = a.hex_max
+    done = True
+    for r in rd.records():
+        k = r.kind
+        if stop and ((stop[0] == 't' and r.vt > stop[1]) or (stop[0] == '#' and r.index > stop[1])):
+            done = False
+            break
+        msg = None
+        if k in (e72rr.MDI_READ, e72rr.MDI_WRITE) and (k == e72rr.MDI_WRITE or r.ret == 16):
+            d = r.f[2:6] if k == e72rr.MDI_READ else r.f[0:4]
+            msg = e72dsp.parse(e72dsp.DL if k == e72rr.MDI_READ else e72dsp.UL, d, r.payload)
+            radio.feed(msg, r.vt)
+            if r.index % 4096 == 0:
+                radio.flush(r.vt)
+        if k not in want or (not a.every and uneventful(r)):
+            continue
+        if start and ((start[0] == 't' and r.vt < start[1]) or (start[0] == '#' and r.index < start[1])):
+            continue
+        lines = []
+        payload = None
+        if msg is not None:
+            text = 'MDI  ' + e72dsp.describe(msg)
+            tn = radio.tn_of(msg)
+            if tn is not None:
+                text += ' tn %d' % tn
+            if k == e72rr.MDI_WRITE and r.ret != 16:
+                text += ' publish ret %d (%s)' % (r.ret, e72rr.strerror(r.err))
+            payload = msg.raw
+        elif k in (e72rr.ISI_READ, e72rr.ISI_WRITE):
+            if r.n:
+                text = e72dsp.isi_describe(e72dsp.UL if k == e72rr.ISI_READ else e72dsp.DL, r.payload)
+                payload = r.payload
+            else:
+                text = e72rr.describe(r)
+            if k == e72rr.ISI_WRITE and r.ret != r.f[0]:
+                text += ' write ret %d%s' % (r.ret, ' (%s)' % e72rr.strerror(r.err) if r.ret < 0 else '')
+        elif k == e72rr.END:
+            text = 'END  ' + e72rr.end_text(r)
+            if e72rr.end_async(r):
+                text += ' (asynchronous: the replay ends there)'
+            if r.n:
+                lines.append('        alignment at end: ' + ' '.join(r.payload.decode('utf-8', 'replace').split()))
+        else:
+            text = e72rr.describe(r)
+            if k in (e72rr.MDI_DSP_GET, e72rr.POOL2_PREAD, e72rr.MDI_BUFFERS, e72rr.RAMDRIVES) and r.n:
+                payload = r.payload
+        if a.offsets:
+            print('%14s it %7d #%-8d @%-9x %s' % (e72rr.fmt_time(r.vt), r.iter, r.index, r.offset, text))
+        else:
+            print('%14s it %7d #%-8d %s' % (e72rr.fmt_time(r.vt), r.iter, r.index, text))
+        for line in lines:
+            print(line)
+        if a.hex and payload:
+            for line in hexdump(payload, hexmax):
+                print(line)
+    if done:
+        print('%s%s' % (rd.count_text(), '' if rd.error is None else '; corrupt record #%d at offset %#x: %s' % rd.error))
+    return 0 if rd.error is None else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split('\n\n', 1)[1])
+    ap.add_argument('recording', help='recording dir (rec/NNN with rec.e72rr) or .e72rr file')
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument('--stats', action='store_true')
+    g.add_argument('--timeline', action='store_true')
+    ap.add_argument('--from', dest='start')
+    ap.add_argument('--to', dest='stop')
+    ap.add_argument('--kinds', default=DEFAULT_KINDS)
+    ap.add_argument('--every', action='store_true')
+    ap.add_argument('--hex', action='store_true')
+    ap.add_argument('--hex-max', type=int, default=256)
+    ap.add_argument('--offsets', action='store_true')
+    a = ap.parse_args()
+    if (a.start or a.stop or a.hex or a.every or a.offsets or a.kinds != DEFAULT_KINDS) and not a.timeline:
+        ap.error('--from, --to, --kinds, --every, --hex and --offsets go with --timeline')
+    try:
+        if a.start:
+            e72rr.parse_when(a.start)
+        if a.stop:
+            e72rr.parse_when(a.stop)
+        kinds_of(a.kinds)
+    except ValueError as e:
+        ap.error(str(e))
+    try:
+        rd = e72rr.Reader(a.recording)
+    except e72rr.FormatError as e:
+        print('e72rec-info: %s' % e, file=sys.stderr)
+        return 2
+    except OSError as e:
+        print('e72rec-info: %s' % e, file=sys.stderr)
+        return 2
+    with rd:
+        if a.stats:
+            return stats(rd)
+        if a.timeline:
+            return timeline(rd, a)
+        return summary(rd, e72rr.read_meta(a.recording), a.recording)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(1)

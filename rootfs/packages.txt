@@ -1,0 +1,25 @@
+# Alpine armhf (= ARMv6 + VFP hard-float, runs on the E72's ARM1176) packages for the SD rootfs.
+# One or more per line, '#' starts a comment. More can be added on the phone: apk add <pkg>.
+
+# base
+alpine-baselayout alpine-release alpine-keys apk-tools busybox busybox-binsh musl tzdata
+ca-certificates ca-certificates-bundle
+
+# console
+nano tmux htop less mc ncurses-terminfo-base kbd kbd-misc font-terminus
+
+# network: Wi-Fi (the `wifi` script), ssh client and server on demand, kexec
+wpa_supplicant iw dropbear openssh-client-default kexec-tools   # dropbear = ssh server; ssh/scp = OpenSSH
+
+# card / filesystems
+e2fsprogs dosfstools
+
+# scripting (python3: for the user's own scripts, nothing in the system uses it)
+python3 git
+
+# games (terminal; the shortcuts are in the Games folder)
+frotz bsd-games
+scummvm dosbox-staging   # through e72-sdl (sdl/: SDL2 on the framebuffer)
+
+# sound: aplay/speaker-test (ALSA goes through the snd-aloop card and e72-audiod into the modem DSP)
+alsa-utils

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DOSBox
+Comment=DOS games from E:\\games\\dos
+Exec=sh -c "mkdir -p /card/games/dos; E72FB_FAKE_GL=1 exec e72-sdl dosbox"
+Icon=code
+Categories=Game;
+X-E72-Trackpad=pointer

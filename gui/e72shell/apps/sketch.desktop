@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sketch
+Comment=draw with the trackpad (test of the mouse for apps)
+Exec=e72shell --sketch
+Icon=image
+X-E72-Trackpad=pointer
+Categories=Graphics;

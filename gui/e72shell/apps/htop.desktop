@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Processes
+Exec=htop
+Icon=chart
+Terminal=true
+X-E72-Trackpad=arrows
