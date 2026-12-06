@@ -27,6 +27,8 @@
 "Reload shortcuts" = "Оновити ярлики"
 "Exit to console" = "Вийти в консоль"
 "Reboot (Symbian)" = "Перезавантажити (Symbian)"
+"Restart into Linux" = "Перезапустити в Linux"
+"restarting, back in Linux in about 2 minutes..." = "перезапуск, знову в Linux приблизно за 2 хвилини..."
 "fork failed" = "не вдалося запустити процес"
 "%s: not found" = "%s: не знайдено"
 "%s: exit %d" = "%s: код виходу %d"

@@ -78,6 +78,8 @@ the card and writes each decision to `E:\linux\autoboot.log`:
   profile is no longer needed: from the "General" profile the modem registered and mobile data came up,
   with the DSP idle at the handoff (clean MDI queues). Linux turns the radio on again.
 - A test round trip (`autoboot-once`, `reboot`, back in Linux) takes about 2 minutes.
+- On the desktop: Menu → **Restart into Linux** does the same (and brings back a modem whose DSP has
+  stopped); Menu → Reboot (Symbian) stays in Symbian.
 - Install LinuxE72 to the phone memory (C:): the startup item names `c:\sys\bin\…`. If the installer
   did not put the startup item into the starter's folder, the first start from the menu copies it
   there from the app's own folder. `autoboot.log` shows for every run who started it and whether the

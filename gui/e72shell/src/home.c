@@ -3,6 +3,7 @@
  * switches, remembered in ~/.config/e72shell/view). Typing letters filters by
  * name; arrows move; Enter runs; the menu key opens the menu. */
 #include "shell.h"
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -225,13 +226,30 @@ void home_create(lv_obj_t * parent) {
 }
 
 /* ---- menu (menu key) ---- */
+/* reboot and come back: LinuxE72 runs at Symbian's start (startup list) and boots Linux again when
+ * E:\linux\autoboot-once is there (it deletes the file first, so a Linux that fails stays in Symbian).
+ * About 2 minutes; also brings back a modem whose DSP has stopped */
+#define AUTOBOOT_ONCE "/card/linux/autoboot-once"
+static void restart_into_linux(void) {
+	FILE * f = fopen(AUTOBOOT_ONCE, "w");
+	if(!f || fprintf(f, "40\n") < 0 || fclose(f)) {
+		shell_toast("%s: %s", AUTOBOOT_ONCE, strerror(errno));
+		return;
+	}
+	shell_toast("%s", _("restarting, back in Linux in about 2 minutes..."));
+	lv_refr_now(NULL);
+	sync();
+	if(system("reboot")) {}
+}
+
 static void on_menu(int i);
 static void open_menu(void) {
 	static char v[48];
 	snprintf(v, sizeof(v), LV_SYMBOL_LIST "  &View: %s", vname[view]);
 	const char * m[] = {v, LV_SYMBOL_KEYBOARD "  &Terminal", LV_SYMBOL_REFRESH "  &Reload shortcuts",
-	                    LV_SYMBOL_CLOSE "  E&xit to console", LV_SYMBOL_POWER "  Re&boot (Symbian)"};
-	menu_open(m, 5, on_menu);
+	                    LV_SYMBOL_CLOSE "  E&xit to console", LV_SYMBOL_LOOP "  Restart into &Linux",
+	                    LV_SYMBOL_POWER "  Re&boot (Symbian)"};
+	menu_open(m, 6, on_menu);
 }
 static void on_menu(int i) {
 	switch(i) {
@@ -239,7 +257,8 @@ static void on_menu(int i) {
 	case 1: term_open(); break;
 	case 2: home_reload(); shell_toast("%d shortcuts", napps); break;
 	case 3: shell_quit(); break;
-	case 4: shell_toast("rebooting..."); lv_refr_now(NULL); sync(); if(system("reboot")) {} break;
+	case 4: restart_into_linux(); break;
+	case 5: shell_toast("rebooting..."); lv_refr_now(NULL); sync(); if(system("reboot")) {} break;
 	}
 }
 
