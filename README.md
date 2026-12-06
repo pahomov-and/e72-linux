@@ -8,9 +8,16 @@ Symbian as an app — nothing is written to the phone's flash. Built on
 [fluffleswaffles/rapuyama-linux](https://github.com/fluffleswaffles/rapuyama-linux).
 
 This repository adds:
-- **one-command Docker build** of everything (kernel + initramfs, the Symbian loader `.sis`);
-- **Wi-Fi firmware extraction that works on fw 091.003** (`tools/e72-wlan-extract.py`);
-- (in progress) an **Alpine armhf rootfs on the SD card** and an **LVGL-based GUI**.
+- **one-command Docker build** of everything (both kernels + initramfs, the Symbian loader `.sis`,
+  the desktop, the SD card rootfs);
+- an **Alpine armhf rootfs on the SD card**;
+- **e72shell**, an LVGL desktop made for the 320×240 screen and the QWERTY keyboard;
+- the **mobile network under Linux**: the phone's own modem firmware runs in a userspace runtime
+  (e72rt), with GPRS data, a flight recorder and replay on the PC;
+- **sound** through the modem DSP, with an ALSA bridge;
+- **Wi-Fi firmware extraction that works on fw 091.003** (`tools/e72-wlan-extract.py`).
+
+The kernel is [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel), branch `e72`.
 
 ## Layout
 
@@ -21,10 +28,13 @@ This repository adds:
 | `scripts/` | build steps run inside the container |
 | `patches/` | our changes on top of upstream |
 | `rootfs/` | SD card rootfs (Alpine armhf) |
-| `gui/` | LVGL bench and launcher |
-| `tools/` | host tools (USB serial shell, Wi-Fi extraction) |
+| `gui/e72shell/` | the desktop (LVGL, C); `lang/` interface languages |
+| `gui/lvgl-bench/` | LVGL speed test on the phone |
+| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, audio) |
+| `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
+| `tools/` | host tools (USB serial shell, Wi-Fi extraction, recorder analysis in `tools/rec/`) |
 | `device/` | small static tools that run on the phone |
-| `docs/` | documentation |
+| `docs/` | documentation (English and Ukrainian) |
 
 Nothing vendor-owned is in this repository. Downloads, build trees and results go to
 `../var/`; your signing key, Wi-Fi firmware (contains your MAC) and RAM dumps go to
@@ -39,9 +49,35 @@ Nothing vendor-owned is in this repository. Downloads, build trees and results g
 Then see `docs/build.md`. Do not redistribute the built `.sis` (upstream code without a licence)
 or an `Image` with Wi-Fi firmware built in.
 
-## Status (fw 091.003)
+## Status (fw 091.003, December 2026)
 
-Boots; display, keyboard, USB serial shell, battery/charging, light sensor, SD card and the secure
-watchdog work. Wi-Fi firmware extracted and built in, not yet tested. No modem, audio, Bluetooth, camera.
+✅ works · 🔶 partly · 🔴 known problem · ❌ not started
 
-License: MIT (our scripts), see `LICENSE`.
+| Area | State |
+|---|---|
+| Boot from Symbian (an app, flash untouched), kernel 6.12, rootfs on the SD card | ✅ |
+| Display, keyboard (Fn/Sym layout), screen and keyboard backlight, auto dimming | ✅ |
+| Desktop e72shell: shortcuts and folders, terminal tabs, Wi-Fi manager, Settings | ✅ |
+| Interface languages: English, Ukrainian | ✅ |
+| Optical trackpad (Navi): arrows or mouse pointer | ✅ |
+| Wi-Fi, SSH, NTP, time zones | ✅ |
+| Mobile network: GSM registration, GPRS data that connects by itself, signal in the status bar | ✅ |
+| Modem DSP fault: the modem stops after 20 min – 1 h until a reboot | 🔴 under investigation |
+| Sound: loudspeaker through the modem DSP, ALSA | 🔶 plays, with dropouts; no headphones, microphone or in-call audio |
+| Battery: level, USB charging, charge limit | ✅ |
+| CPU frequency 192 / 450 / 597 MHz at run time, per shortcut | ✅ |
+| Sensors: accelerometer, compass, ambient light | ✅ values readable (IIO); not used by apps yet |
+| Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
+| Calls, SMS | ❌ |
+| Bluetooth, GPS, camera, FM radio | ❌ |
+| GSM / 3G mode switch | ❌ only from Symbian |
+
+Planned next: a long run of the modem at 450 MHz (does the DSP fault follow the CPU clock?),
+sound without dropouts and with headphones, finer CPU frequency steps, screen rotation from the
+accelerometer, calls and SMS.
+
+The desktop is described in [docs/desktop.md](docs/desktop.md), the SD card in
+[docs/sdcard.md](docs/sdcard.md), the modem recorder in [docs/recorder.md](docs/recorder.md).
+
+License: MIT for our scripts and tools (see `LICENSE`); a file with an SPDX header carries that
+licence (the modem runtime patches are GPL-2.0 like the code they change).
