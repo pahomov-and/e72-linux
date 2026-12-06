@@ -9,14 +9,16 @@ set -euo pipefail
 
 DL=/dl OUT=/out WORK=/work KEYS=/keys FW=/fw E72=/e72
 KSRC=/kernel                            # kernel: e72-kernel (read only), out-of-tree build
+RSRC=/rapuyama                          # rapuyama-linux fork checkout, branch e72 (read only)
 KB_STD="$WORK/kbuild-e72"               # the desktop kernel (e72_defconfig)
 KB_CELL="$WORK/kbuild-e72-cell"         # the kernel with the modem (e72_cell_defconfig)
-R="$WORK/rapuyama-linux"               # work tree (patches + build)
-PRISTINE="$DL/git/rapuyama-linux"       # clean clone with submodules (cache)
+R="$WORK/rapuyama-linux"               # work tree: the fork checkout + submodules, builds in place
+PRISTINE="$DL/git/rapuyama-linux"       # upstream clone at UP_REV: the cache of the submodules
 
 UP_URL=https://github.com/fluffleswaffles/rapuyama-linux.git
-UP_REV=2e30eb97081d9f0b42864fd720043f527add1343   # the one the E72 port was tested with
-SUBS=(linux/kernel/linux tools/src/ensymble tools/src/elf2e32_next
+UP_REV=2e30eb97081d9f0b42864fd720043f527add1343   # the fork's base (the E72 port was tested with it)
+# the kernel submodule (linux/kernel/linux, 1.6 GB) is not needed: the kernel comes from e72-kernel
+SUBS=(tools/src/ensymble tools/src/elf2e32_next
       symbian/oss.FCL.sf.os.kernelhwsrv symbian/FCL.sf.incubator.modemadaptation)
 
 GCCE_URL='https://archive.org/download/symbian_dev/Compilers.zip/Compilers%2FGCCE%204.6.3%2Farm-2012.03-42-arm-none-symbianelf-i686-pc-linux-gnu.tar.bz2'
@@ -130,8 +132,18 @@ step_toolchain() {
 	"$GCCE_DIR/arm-2012.03/bin/arm-none-symbianelf-gcc" --version | head -1
 }
 
+rapuyama_rev() { # the fork commit, marked when there are uncommitted changes
+	local r; r=$(git -C "$RSRC" rev-parse --short=12 HEAD 2>/dev/null || echo '?')
+	git -C "$RSRC" diff --quiet HEAD 2>/dev/null || r="$r-dirty"
+	echo "$r"
+}
+
 step_sources() {
-	log "rapuyama-linux sources @ ${UP_REV:0:7} + submodules"
+	# rapuyama-linux comes from our fork (github.com/pahomov-and/rapuyama-linux, branch e72): upstream
+	# 2e30eb9 + the NathansLab E72 port + our changes, as commits. The submodules are upstream's, unchanged
+	# in the fork: they come from a clone of upstream at UP_REV (cache).
+	[ -d "$RSRC/.git" ] || die "no rapuyama-linux checkout at E72_RAPUYAMA ($RSRC)"
+	log "submodules: rapuyama-linux upstream @ ${UP_REV:0:7}"
 	if [ ! -e "$PRISTINE/.complete" ]; then
 		rm -rf "$PRISTINE"; mkdir -p "$DL/git"
 		git clone "$UP_URL" "$PRISTINE"
@@ -143,33 +155,31 @@ step_sources() {
 		echo "   present: $PRISTINE"
 	fi
 
-	if [ ! -e "$R/.e72-prepared" ]; then
-		log "work tree $R + E72 files and patches"
-		rm -rf "$R"; cp -a "$PRISTINE" "$R"; rm -f "$R/.complete"
-		"$E72/tools/apply-to-upstream.sh" "$R"
-		touch "$R/.e72-prepared"
-	else
-		echo "   present: $R (patches already applied)"
+	log "rapuyama-linux $(rapuyama_rev) -> $R"
+	if [ ! -e "$R/.e72-fork" ]; then
+		rm -rf "$R"; git clone -q --no-checkout "$RSRC" "$R"
+		local s
+		for s in "${SUBS[@]}"; do
+			mkdir -p "$R/$s"
+			(cd "$PRISTINE/$s" && tar --exclude=.git -cf - .) | tar -xf - -C "$R/$s"
+		done
+		# ensymble (a submodule, so not in the fork): run diagnostic apps on install, from the
+		# NathansLab port
+		patch -s -p1 -d "$R/tools/src/ensymble" < "$E72/tools/ensymble-run-on-install.patch"
+		touch "$R/.e72-fork"
+	fi
+	# every build: the checkout's HEAD plus its uncommitted changes (like the kernel); build products
+	# (untracked) stay for incremental builds
+	git -C "$R" fetch -q "$RSRC" HEAD
+	git -C "$R" checkout -q -f --detach FETCH_HEAD
+	git -C "$RSRC" diff --binary HEAD > "$R/.e72-uncommitted.diff"
+	if [ -s "$R/.e72-uncommitted.diff" ]; then
+		echo "   + uncommitted changes of the checkout"
+		git -C "$R" apply "$R/.e72-uncommitted.diff"
 	fi
 }
 
-step_patches() {
-	# our changes on top of upstream: /repo/patches/<group>/*.patch on the rapuyama-linux tree,
-	# each once (marker in $R/.e72-linux-patches/)
-	local d="$R/.e72-linux-patches" p n
-	mkdir -p "$d"
-	for p in /repo/patches/e72/*.patch; do
-		[ -e "$p" ] || continue
-		n="$(basename "$p")"
-		[ -e "$d/$n" ] && continue
-		echo "   patch: $n"
-		git -C "$R" apply --unsafe-paths "$p"
-		touch "$d/$n"
-	done
-}
-
 step_prepare() {
-	step_patches
 	log "toolchain bridges, elf2e32_next, certificate"
 	# build_app.sh looks for GCCE and elf2e32 in the tree
 	mkdir -p "$R/tools/gcce" "$R/tools/bin" "$R/work"
@@ -394,33 +404,9 @@ step_cell() {
 	# checks of their fw 091.004 (docs/isasw-e72-map.md). A separate kernel (VMSPLIT_3G25, Phonet,
 	# ISI, MDI, the SIM bridge; e72_cell_defconfig from e72-kernel): the normal kernel is untouched.
 	log "mobile network: cell kernel (e72-kernel $(kernel_rev)), e72rt, modules"
-	local d="$R/.e72-linux-patches" S="$R/linux/e5-cell" C="$OUT/cell"
+	local S="$R/linux/e5-cell" C="$OUT/cell"
 	local KB="$KB_CELL"
-	mkdir -p "$d" "$C"
-	if [ ! -e "$d/cell-0001-e5-cell-e72-fw-091.004.patch" ]; then
-		git -C "$R" apply --unsafe-paths "$E72/cell/0001-e5-cell-e72-fw-091.004.patch"
-		touch "$d/cell-0001-e5-cell-e72-fw-091.004.patch"
-	fi
-	install -m 644 "$E72"/cell/sim/*.h "$E72/cell/sim/meas_tap.c" "$S/sim/"
-	mkdir -p "$S/e72mem"
-	install -m 644 "$E72"/cell/e72mem/* "$S/e72mem/"
-	# e72mem and the files from $E72/cell/sim (firmware headers, meas_tap.c) are copied again on every
-	# build: their part of a patch is applied every time; the rest (runtime) once, by marker (0008
-	# changes both e72mem and e5rt-sim.c; applying it whole twice fails). Without this a rebuild lost
-	# the 0025-0027 changes in e72_fw091004.h (E72_TCB, E72_IN_IRQ...), while a clean build kept them.
-	local fresh=(--include='linux/e5-cell/e72mem/*') stale=(--exclude='linux/e5-cell/e72mem/*') f
-	for f in "$E72"/cell/sim/*.h "$E72/cell/sim/meas_tap.c"; do
-		fresh+=(--include="linux/e5-cell/sim/$(basename "$f")")
-		stale+=(--exclude="linux/e5-cell/sim/$(basename "$f")")
-	done
-	for p in /repo/patches/cell/*.patch; do   # our runtime/e72mem changes, after the E72 patch and the copies
-		[ -e "$p" ] || continue
-		git -C "$R" apply --unsafe-paths "${fresh[@]}" "$p"   # nothing matched: rc 0
-		[ -e "$d/cell-$(basename "$p")" ] && continue
-		echo "   patch: $(basename "$p")"
-		git -C "$R" apply --unsafe-paths "${stale[@]}" "$p"
-		touch "$d/cell-$(basename "$p")"
-	done
+	mkdir -p "$C"
 	kernel_build e72_cell_defconfig "$KB" Image modules nokia/e72-cell.dtb
 	install -m 644 "$KB/arch/arm/boot/Image" "$C/Image"
 	install -m 644 "$KB/arch/arm/boot/dts/nokia/e72-cell.dtb" "$C/e72-cell.dtb"
@@ -462,18 +448,15 @@ step_cell() {
 	rm -rf "$M"; mkdir -p "$M"; cp "$S"/e72mem/* "$M/"
 	make -C "$KSRC" O="$KB" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- M="$M" KBUILD_MODPOST_WARN=1 modules
 	install -m 644 "$M/e72mem.ko" "$C/"
-	install -m 755 "$E72/cell/e72-mobile-boot.sh" "$C/"
-	rm -f "$C/e72-rec-stop.sh"   # cell-boot/0002 creates it, and patch refuses to create an existing file
-	for p in /repo/patches/cell-boot/*.patch; do   # radio on after an offline handoff, E72 replies, flight recorder
-		[ -e "$p" ] && patch -s -d "$C" -p1 < "$p"
-	done
+	install -m 755 "$S/e72-mobile-boot.sh" "$C/"   # the modem boot script
+	install -m 644 "$S/e72-rec-stop.sh" "$C/"      # flight recorder stop (sourced)
 	ls -la "$C"
 }
 
 step_status() {
 	echo "GCCE:       $([ -x "$GCCE_DIR/arm-2012.03/bin/arm-none-symbianelf-g++" ] && echo yes || echo no)"
 	echo "sources:    $([ -e "$PRISTINE/.complete" ] && echo yes || echo no)  ($PRISTINE)"
-	echo "tree:       $([ -e "$R/.e72-prepared" ] && echo prepared || echo no)  ($R)"
+	echo "tree:       $([ -e "$R/.e72-fork" ] && echo prepared || echo no)  ($R, from rapuyama-linux $(rapuyama_rev))"
 	echo "kernel:     e72-kernel $(kernel_rev)  ($KSRC)"
 	echo "busybox:    $([ -s "$BB" ] && echo yes || echo no)"
 	echo "rootfs:     $([ -e "$R/work/rootfs-e72.pruned" ] && echo built || echo no)"

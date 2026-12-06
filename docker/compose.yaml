@@ -6,6 +6,8 @@
 #   E72_PRIVATE  (default ../../private) keys/ (.sis signing), fw/ (WL1251 fw+nvs): never in git
 #   E72_REPO     (default ../../ext/nokia-e72-linux)  the NathansLab/nokia-e72-linux port (read only)
 #   E72_KERNEL   (default ../../e72-kernel)  kernel sources (read only; out-of-tree build, O=/work/...)
+#   E72_RAPUYAMA (default ../../rapuyama-linux)  rapuyama-linux fork, branch e72 (read only; copied
+#                into /work/rapuyama-linux and built there)
 # ":z": the SELinux label (Fedora).
 name: e72-linux
 
@@ -25,5 +27,6 @@ services:
       - ${E72_PRIVATE:-../../private}/fw:/fw:ro,z
       - ${E72_REPO:-../../ext/nokia-e72-linux}:/e72:ro,z
       - ${E72_KERNEL:-../../e72-kernel}:/kernel:ro,z
+      - ${E72_RAPUYAMA:-../../rapuyama-linux}:/rapuyama:ro,z
       - ../scripts:/scripts:ro,z
       - ..:/repo:ro,z

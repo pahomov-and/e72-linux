@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """e72rr: read (and write) e72rt flight recordings, format version 1, and e72rt logs.
 
-The format is defined by sim/e72rr.h of the e72rt runtime (patches/cell/0016-flight-recorder.patch);
+The format is defined by linux/e5-cell/sim/e72rr.h of the e72rt runtime (rapuyama-linux fork, branch e72; cell/0016);
 this module follows it to the letter and refuses any other version. In short:
 
   header (little-endian): char[6] "E72RR1", u16 version, u32 header size (= offset of the first

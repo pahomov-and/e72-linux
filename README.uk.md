@@ -17,7 +17,11 @@ Symbian як застосунок — у флеш-пам'ять телефона
 - **звук** через DSP модема, з мостом ALSA;
 - **видобування прошивки Wi-Fi, що працює на fw 091.003** (`tools/e72-wlan-extract.py`).
 
-Ядро — [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel), гілка `e72`.
+Ядро — [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel) (форк
+fluffleswaffles/linux), завантажувач Symbian, initramfs і середовище модема —
+[pahomov-and/rapuyama-linux](https://github.com/pahomov-and/rapuyama-linux) (форк
+fluffleswaffles/rapuyama-linux); обидва в гілці `e72`, поруч із цим репозиторієм
+(`../e72-kernel`, `../rapuyama-linux`; `build.sh` клонує їх, якщо їх немає).
 
 ## Структура
 
@@ -26,7 +30,6 @@ Symbian як застосунок — у флеш-пам'ять телефона
 | `build.sh` | точка входу на хості |
 | `docker/` | образ для збирання (Debian bullseye: GCCE, python2, крос-компілятори ARM) + compose |
 | `scripts/` | кроки збирання, що виконуються в контейнері |
-| `patches/` | наші зміни поверх upstream |
 | `rootfs/` | rootfs для SD-карти (Alpine armhf) |
 | `gui/e72shell/` | робочий стіл (LVGL, C); `lang/` — мови інтерфейсу |
 | `gui/lvgl-bench/` | тест швидкості LVGL на телефоні |

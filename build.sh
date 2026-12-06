@@ -17,6 +17,9 @@
 #   E72_VAR=../var  E72_PRIVATE=../private  E72_REPO=../ext/nokia-e72-linux
 #   E72_KERNEL=../e72-kernel  (kernel: github.com/pahomov-and/e72-kernel, branch e72; builds what
 #                              is in that folder now: HEAD plus uncommitted changes)
+#   E72_RAPUYAMA=../rapuyama-linux  (Symbian loader, initramfs, modem runtime:
+#                              github.com/pahomov-and/rapuyama-linux, branch e72; the same: HEAD
+#                              plus uncommitted changes)
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$HERE"
@@ -26,6 +29,7 @@ export E72_VAR="$(readlink -m "${E72_VAR:-$HERE/../var}")"
 export E72_PRIVATE="$(readlink -m "${E72_PRIVATE:-$HERE/../private}")"
 export E72_REPO="$(readlink -m "${E72_REPO:-$HERE/../ext/nokia-e72-linux}")"
 export E72_KERNEL="$(readlink -m "${E72_KERNEL:-$HERE/../e72-kernel}")"
+export E72_RAPUYAMA="$(readlink -m "${E72_RAPUYAMA:-$HERE/../rapuyama-linux}")"
 mkdir -p "$E72_VAR"/{dl,work,out} "$E72_PRIVATE"/{keys,fw}
 chmod 700 "$E72_PRIVATE"
 
@@ -35,7 +39,13 @@ if [ ! -d "$E72_REPO/.git" ]; then
 fi
 if [ ! -e "$E72_KERNEL/Makefile" ]; then
 	echo ">> no $E72_KERNEL: cloning pahomov-and/e72-kernel (branch e72)"
-	git clone -b e72 https://github.com/pahomov-and/e72-kernel.git "$E72_KERNEL"
+	# a fork of fluffleswaffles/linux: the full Linux history is gigabytes, the build needs only the
+	# tree (git fetch --unshallow later for the whole history)
+	git clone --depth 50 --single-branch -b e72 https://github.com/pahomov-and/e72-kernel.git "$E72_KERNEL"
+fi
+if [ ! -d "$E72_RAPUYAMA/.git" ]; then
+	echo ">> no $E72_RAPUYAMA: cloning pahomov-and/rapuyama-linux (branch e72)"
+	git clone -b e72 https://github.com/pahomov-and/rapuyama-linux.git "$E72_RAPUYAMA"
 fi
 
 DC=(docker compose -f "$HERE/docker/compose.yaml")

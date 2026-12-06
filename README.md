@@ -17,7 +17,11 @@ This repository adds:
 - **sound** through the modem DSP, with an ALSA bridge;
 - **Wi-Fi firmware extraction that works on fw 091.003** (`tools/e72-wlan-extract.py`).
 
-The kernel is [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel), branch `e72`.
+The kernel is [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel) (a fork of
+fluffleswaffles/linux), the Symbian loader, the initramfs and the modem runtime are
+[pahomov-and/rapuyama-linux](https://github.com/pahomov-and/rapuyama-linux) (a fork of
+fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this repository
+(`../e72-kernel`, `../rapuyama-linux`; `build.sh` clones them if missing).
 
 ## Layout
 
@@ -26,7 +30,6 @@ The kernel is [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel
 | `build.sh` | entry point on the host |
 | `docker/` | build image (Debian bullseye: GCCE, python2, ARM cross compilers) + compose |
 | `scripts/` | build steps run inside the container |
-| `patches/` | our changes on top of upstream |
 | `rootfs/` | SD card rootfs (Alpine armhf) |
 | `gui/e72shell/` | the desktop (LVGL, C); `lang/` interface languages |
 | `gui/lvgl-bench/` | LVGL speed test on the phone |

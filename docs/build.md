@@ -36,21 +36,25 @@ Commands:
 |------|-----------|-----|
 | `../var/dl/` | `/dl` | **download cache**: GCCE 4.6.3, BusyBox, Alpine packages, git clones of `rapuyama-linux`, `lv_port_linux`. Downloaded once |
 | `../var/out/` | `/out` | **result**: `Image`, `e72.dtb`, `e72-level.dtb`, `*.sis`, `gui/`, `SHA256SUMS`, `BUILDINFO.txt` |
-| `../var/work/` | `/work` | work trees (`rapuyama-linux` + E72 patches, `lvgl-bench`) |
+| `../var/work/` | `/work` | work trees (`rapuyama-linux` from the fork + submodules, kernel builds, `lvgl-bench`) |
 | `../private/keys/` | `/keys` | `.sis` signing certificate (RSA-1024/SHA-1). Empty → one is generated. **Private** |
 | `../private/fw/` | `/fw` (ro) | `ti-connectivity/wl1251-{fw,nvs}.bin` — built into the kernel. **Private** (MAC) |
-| `../ext/nokia-e72-linux` | `/e72` (ro) | the E72 port (NathansLab) |
+| `../ext/nokia-e72-linux` | `/e72` (ro) | the E72 port (NathansLab): only its ensymble patch is still used |
+| `../e72-kernel` | `/kernel` (ro) | the kernel (`E72_KERNEL`) |
+| `../rapuyama-linux` | `/rapuyama` (ro) | Symbian loader, initramfs, modem runtime (`E72_RAPUYAMA`) |
 | `scripts/`, the whole repo | `/scripts`, `/repo` (ro) | our scripts and sources |
 
-Override: `E72_VAR=… E72_PRIVATE=… E72_REPO=… ./build.sh`. The `:z` labels are needed for SELinux on Fedora.
+Override: `E72_VAR=… E72_PRIVATE=… E72_REPO=… E72_KERNEL=… E72_RAPUYAMA=… ./build.sh`. The `:z` labels are needed for SELinux on Fedora.
 The container runs under the host UID/GID.
 
 ## What gets built
 
 1. GCCE 4.6.3 from archive.org (SHA-256 check) → `dl/toolchains/gcce`.
-2. `fluffleswaffles/rapuyama-linux` @ `2e30eb9` + 5 submodules → `dl/git/rapuyama-linux` (clean copy).
-3. A copy in `work/rapuyama-linux`, then `apply-to-upstream.sh` from the E72 repo (loader, initramfs, ensymble; its
-   kernel patches also land in the wrapper's kernel submodule, but the kernel is no longer built from there).
+2. `fluffleswaffles/rapuyama-linux` @ `2e30eb9` + 4 submodules → `dl/git/rapuyama-linux`: only the cache of the
+   submodules (ensymble, elf2e32_next, two Symbian source trees).
+3. `work/rapuyama-linux`: a clone of the fork checkout `../rapuyama-linux` (github.com/pahomov-and/rapuyama-linux,
+   branch `e72`: upstream + the NathansLab E72 port + our changes, as commits) with the submodules copied in and the
+   port's ensymble patch. Every build checks out its HEAD and applies its uncommitted changes, like the kernel.
 4. `elf2e32_next` from source, toolchain bridges, the certificate in `driver/sis/`.
 5. `.sis`: `tramp_boot.hdr`, `tramp_scatter.hdr`, `driver/stage-e5`, then `build_app.sh` ×3 (ensymble via python2).
 6. BusyBox + Alpine v3.22 armhf userland (`e72-rootfs.sh`).

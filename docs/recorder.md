@@ -7,13 +7,12 @@ the `e72rt` process. On the PC the same binary under `qemu-arm -cpu arm1176` fee
 goes down the same command path as on the phone. A failure from the phone can be repeated as many times as you like:
 under gdb, with memory watchers, with dumps at the right moment. Neither the radio nor the SIM is needed for this.
 
-> **Status.** The recorder (`patches/cell/0015`, `0016`), the boot step (`patches/cell-boot/0002`) and
-> the PC tools (`tools/rec/`) have been tested only on the PC, under qemu, on recordings with emulated devices
-> (`E5RT_REC_FAKEDEV=1`) and on old logs. **None of this has been run on the phone yet.** The first
-> recording from the phone will be the first end-to-end test of the wrappers around the real devices.
+> **Status.** The recorder (commits `cell/0015`, `0016` of the rapuyama-linux fork, branch `e72`), the boot
+> step (`cell-boot/0002`) and the PC tools (`tools/rec/`) work on the phone since 2026-12-05: recordings from
+> the phone replay on the PC with no divergence, and they found the GPRS T3192 and SIM FIFO faults.
 
 The file format and all the recording and replay rules are described in the header `sim/e72rr.h`. It appears in
-`linux/e5-cell/sim/` of the `rapuyama-linux` tree after patch `0016`. **This header is the primary source.**
+`linux/e5-cell/sim/` of the `rapuyama-linux` fork (commit `cell/0016`). **This header is the primary source.**
 This page covers how to use it.
 
 ## 1. How it works
