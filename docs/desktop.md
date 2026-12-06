@@ -210,8 +210,8 @@ to be running: 3G boot, `/run/e72-mobile/e72rt.pid` exists, `state` ≠ `stopped
   - **Volume** `< 10/25/50/75/100 % >`;
   - **Duration** `< 1/2/3/5/10 s | until Enter >`.
   Changing the frequency or volume while playing restarts the tone. Esc or leaving the screen stops it.
-- The player is a separate program `/card/linux/cell/e72pcm` (modem runtime tree, GPL, patch
-  `cell/0028`, based on `audio.c` of the E6 port). The application runs `e72pcm -q -f <Hz> -v <%> -t <s>`, watches it
+- The player is a separate program `/card/linux/cell/e72pcm` (`audio/e72pcm.c` + `audio/dsppcm.c`, GPL,
+  based on `audio.c` of the E6 port). The application runs `e72pcm -q -f <Hz> -v <%> -t <s>`, watches it
   (`waitpid`, the `PLAYING` line in `/tmp/e72pcm.log`) and stops it with SIGTERM: e72pcm closes the stream
   properly.
 - e72pcm loads the ACodec clock module (`rapuyama-acodec-clock.ko`) by itself. The kernel needs a user counter for

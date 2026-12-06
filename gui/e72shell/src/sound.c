@@ -2,8 +2,8 @@
 /* Sound test: a sine tone through the modem DSP's PCM ring (the project notes, docs/audio.md, stage 5).
  *
  * The E72 has no audio path of its own under Linux: sound goes through the modem DSP, which the modem
- * firmware (the e72rt runtime) drives. The player is a separate program, e72pcm (the modem runtime's
- * tree, linux/e5-cell/e72pcm.c, GPL-2.0, after the E6 port's audio.c): it opens the DSP's PCM stream,
+ * firmware (the e72rt runtime) drives. The player is a separate program, e72pcm (audio/e72pcm.c,
+ * GPL-2.0, after the E6 port's audio.c): it opens the DSP's PCM stream,
  * channel and route, turns the output path on through the firmware's audio server and keeps the ring
  * filled with the tone; it also loads the ACodec clock module. This screen only starts it with the
  * chosen frequency, volume and duration, shows its state and stops it (SIGTERM: e72pcm closes the

@@ -423,10 +423,12 @@ step_cell() {
 		"$S/sim/os_timer_runtime.c" "$S/sim/identity_runtime.c" "$S/sim/kasumi_runtime.c" "$S/sim/meas_tap.c" \
 		"$S/sim/e72rr.c"   # flight recorder: records the firmware inputs, replays under qemu (cell/0016)
 	for p in pnping e5gprs; do "${CC[@]}" -o "$C/$p" "$S/$p.c"; done
-	# e72pcm: PCM test through the DSP ring (cell/0028, the E6 audio.c protocol); e72shell's Sound test runs it
-	"${CC[@]}" -Wno-address-of-packed-member -o "$C/e72pcm" "$S/e72pcm.c" "$S/dsppcm.c" -lm
-	# e72-audiod: ALSA (snd-aloop) -> the DSP ring; sound modules and the start script (utils/e72-audio-start.sh)
-	"${CC[@]}" -Wno-address-of-packed-member -o "$C/e72-audiod" "$S/e72-audiod.c" "$S/dsppcm.c"
+	# sound (audio/: ours, GPL-2.0, the E6 audio.c protocol): e72pcm, the PCM test through the DSP ring that
+	# e72shell's Sound test runs; e72-audiod, ALSA (snd-aloop) -> the DSP ring, started by
+	# utils/e72-audio-start.sh with the sound modules below
+	local A=/repo/audio
+	"${CC[@]}" -Wno-address-of-packed-member -o "$C/e72pcm" "$A/e72pcm.c" "$A/dsppcm.c" -lm
+	"${CC[@]}" -Wno-address-of-packed-member -o "$C/e72-audiod" "$A/e72-audiod.c" "$A/dsppcm.c"
 	mkdir -p "$C/snd"
 	install -m 644 "$KB/sound/soundcore.ko" "$KB/sound/core/snd.ko" "$KB/sound/core/snd-timer.ko" \
 		"$KB/sound/core/snd-pcm.ko" "$KB/sound/drivers/snd-aloop.ko" "$C/snd/"

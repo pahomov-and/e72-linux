@@ -33,7 +33,8 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `rootfs/` | SD card rootfs (Alpine armhf) |
 | `gui/e72shell/` | the desktop (LVGL, C); `lang/` interface languages |
 | `gui/lvgl-bench/` | LVGL speed test on the phone |
-| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, audio) |
+| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon) |
+| `audio/` | sound through the modem DSP: `dsppcm` (the DSP's PCM ring), `e72pcm` (test tone), `e72-audiod` (ALSA bridge); GPL-2.0 |
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
 | `tools/` | host tools (USB serial shell, Wi-Fi extraction, recorder analysis in `tools/rec/`) |
 | `device/` | small static tools that run on the phone |
@@ -83,4 +84,4 @@ The desktop is described in [docs/desktop.md](docs/desktop.md), the SD card in
 [docs/sdcard.md](docs/sdcard.md), the modem recorder in [docs/recorder.md](docs/recorder.md).
 
 License: MIT for our scripts and tools (see `LICENSE`); a file with an SPDX header carries that
-licence (the modem runtime patches are GPL-2.0 like the code they change).
+licence (`audio/` is GPL-2.0, like the E6 port's `audio.c` it follows).
