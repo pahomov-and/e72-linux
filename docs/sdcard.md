@@ -84,3 +84,18 @@ the card and writes each decision to `E:\linux\autoboot.log`:
   startup item is in place.
 - In Linux, the desktop e72shell starts by itself (init, `e72_gui` in `init.sh`). "Exit to console" in its
   menu leaves it; a crash restarts it. `e72.nogui` on the kernel command line keeps the console.
+
+## What the loader takes from Symbian by itself
+
+Before it hands over, LinuxE72 writes what Linux needs from this phone into `E:\linux\`, once (only when
+the file is missing), so no RAM dump and no PC step is needed:
+
+| File | What | How |
+|---|---|---|
+| `wl1251-fw.bin`, `wl1251-nvs.bin` | WLAN firmware and calibration (Nokia's, not distributable) | from `wlanhwinit.dll` in the ROM, found by checksum (the E72's dll is another build than the E5's) |
+| `e5-wlan-mac` | the phone's WLAN MAC | asked from the modem |
+| `e72-audio` | the PCM buffers the DSP gave Symbian at its boot (`buffer0=<DSP address> <size>`) | `aamdaifdriver.ldd`'s table, found in RAM by the driver object; read by the sound tools (`audio/dsppcm.c`) |
+| `e72-time` | Symbian's clock | written last, right before the handoff |
+
+`E:\boot.log` shows each step (`wlan:`, `audio:`, `radio:`). The WLAN and audio searches have been checked
+against a RAM dump of this firmware, not yet on a phone run.

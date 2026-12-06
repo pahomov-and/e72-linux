@@ -227,7 +227,8 @@ out:
 
 int main(int argc, char **argv)
 {
-	unsigned long address = DSPPCM_ADDRESS, size = DSPPCM_SIZE;
+	unsigned long address, size;
+	dsppcm_ring_default(&address, &size);	/* -a / -s below override it */
 	int verbose = 0, c;
 	while ((c = getopt(argc, argv, "va:s:")) != -1) {
 		switch (c) {

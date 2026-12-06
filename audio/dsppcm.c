@@ -151,6 +151,25 @@ static const unsigned char ctl[5][32] = {	/* E6 audio_start, app id at [1] */
 };
 static const size_t ctl_len[5] = {15, 15, 15, 23, 31};
 
+void dsppcm_ring_default(unsigned long *address, unsigned long *size)
+{
+	char line[128];
+	unsigned long a, s;
+	*address = DSPPCM_ADDRESS;
+	*size = DSPPCM_SIZE;
+	FILE *f = fopen(DSPPCM_RING_FILE, "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "buffer0=%li %li", &a, &s) == 2) {
+			/* the ring holds whole blocks: the rest of the buffer stays unused */
+			*address = a;
+			*size = s - s % DSPPCM_BLOCK;
+			break;
+		}
+	fclose(f);
+}
+
 int dsppcm_init(struct dsppcm *p, unsigned long address, unsigned long size, int verbose)
 {
 	memset(p, 0, sizeof(*p));

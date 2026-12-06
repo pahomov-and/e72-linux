@@ -41,7 +41,8 @@ static void tone(int16_t *f, double amp)
 int main(int argc, char **argv)
 {
 	double seconds = 3, amp = 0.5;
-	unsigned long address = DSPPCM_ADDRESS, size = DSPPCM_SIZE;
+	unsigned long address, size;
+	dsppcm_ring_default(&address, &size);	/* -a / -s below override it */
 	int dry = 0, quiet = 0, c;
 	while ((c = getopt(argc, argv, "f:t:v:a:s:nq")) != -1) {
 		switch (c) {

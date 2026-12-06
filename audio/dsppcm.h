@@ -19,6 +19,10 @@ struct dsppcm {
 	unsigned char tid;
 };
 
+/* the ring the DSP gave Symbian (buffer 0 of its MDAIF table), as LinuxE72 found it at the handoff:
+ * /card/linux/e72-audio "buffer0=<DSP address> <size>"; without the file DSPPCM_ADDRESS / DSPPCM_SIZE */
+#define DSPPCM_RING_FILE "/card/linux/e72-audio"
+void dsppcm_ring_default(unsigned long *address, unsigned long *size);
 /* map the ring, add the Phonet route to the DSP, open the socket; load the ACodec clock module */
 int dsppcm_init(struct dsppcm *p, unsigned long address, unsigned long size, int verbose);
 /* one 240-frame block from interleaved s16 stereo (NULL = silence) at the write position, volume 0..256 */
