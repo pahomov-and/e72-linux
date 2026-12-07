@@ -13,6 +13,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -237,6 +238,10 @@ static int audio_start(struct dsppcm *p)
 	for (unsigned i = 0; i < 5; i++) {
 		memcpy(b, ctl[i], ctl_len[i]);
 		b[1] = (unsigned char)p->app;
+		/* the output: control id 0c of the 4th message (E6: 4 = loudspeaker); E72_AUDIO_OUTPUT=<n>
+		   overrides it while the earpiece / headphone values are tried out */
+		if (i == 3 && getenv("E72_AUDIO_OUTPUT"))
+			b[12] = (unsigned char)strtoul(getenv("E72_AUDIO_OUTPUT"), NULL, 0);
 		n = exchange(p, 0x0b, b, ctl_len[i], 0x15, r, p->verbose);
 		if (n < 4 || r[3])
 			return -1;
