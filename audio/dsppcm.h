@@ -16,8 +16,15 @@ struct dsppcm {
 	unsigned writepos, lastread;	/* byte offsets */
 	uint64_t written, consumed;
 	int fd, app, opened, channel, verbose;
+	int lock;			/* DSPPCM_LOCK while a stream is open, else -1 */
 	unsigned char tid;
 };
+
+/* One stream at a time: the DSP stops answering (and the modem firmware resets) when a second client
+ * opens a PCM stream while one plays. dsppcm_open holds this lock until dsppcm_close; a second
+ * client waits up to DSPPCM_LOCK_WAIT_MS for it and then fails. */
+#define DSPPCM_LOCK "/run/e72-dsppcm.lock"
+#define DSPPCM_LOCK_WAIT_MS 5000
 
 /* the ring the DSP gave Symbian (buffer 0 of its MDAIF table), as LinuxE72 found it at the handoff:
  * /card/linux/e72-audio "buffer0=<DSP address> <size>"; without the file DSPPCM_ADDRESS / DSPPCM_SIZE */
@@ -34,6 +41,6 @@ int dsppcm_open(struct dsppcm *p);
 int dsppcm_publish(struct dsppcm *p);
 /* bytes written and not yet consumed */
 static inline unsigned dsppcm_queued(const struct dsppcm *p) { return (unsigned)(p->written - p->consumed); }
-/* close everything dsppcm_open opened (also after a failed open); 0 = clean */
+/* close everything dsppcm_open opened (also after a failed open) and drop the lock; 0 = clean */
 int dsppcm_close(struct dsppcm *p);
 #endif

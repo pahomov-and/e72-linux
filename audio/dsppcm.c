@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -174,6 +175,7 @@ int dsppcm_init(struct dsppcm *p, unsigned long address, unsigned long size, int
 {
 	memset(p, 0, sizeof(*p));
 	p->fd = -1;
+	p->lock = -1;
 	p->verbose = verbose;
 	if (size % DSPPCM_BLOCK || size < 8 * DSPPCM_BLOCK || address % 4 || address < 0x140000 || address + size > 0x1ff000) {
 		fprintf(stderr, "dsppcm: bad ring %#lx + %#lx\n", address, size);
@@ -242,8 +244,31 @@ static int audio_start(struct dsppcm *p)
 	return 0;
 }
 
+static int stream_lock(struct dsppcm *p)
+{
+	if (p->lock >= 0)
+		return 0;
+	int fd = open(DSPPCM_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		fprintf(stderr, "dsppcm: %s: %s\n", DSPPCM_LOCK, strerror(errno));
+		return -1;
+	}
+	for (int waited = 0; flock(fd, LOCK_EX | LOCK_NB); waited += 50) {
+		if (errno != EWOULDBLOCK || waited >= DSPPCM_LOCK_WAIT_MS) {
+			fprintf(stderr, "dsppcm: another program plays through the DSP\n");
+			close(fd);
+			return -1;
+		}
+		usleep(50000);
+	}
+	p->lock = fd;
+	return 0;
+}
+
 int dsppcm_open(struct dsppcm *p)
 {
+	if (stream_lock(p))
+		return -1;
 	if (dsp(p, open_pcm, sizeof(open_pcm), 0x33, 4))
 		return -1;
 	p->opened = 1;
@@ -298,6 +323,10 @@ int dsppcm_close(struct dsppcm *p)
 		if (dsp(p, close_channel, sizeof(close_channel), 0x3e, 4))
 			failed = 1;
 		p->channel = 0;
+	}
+	if (p->lock >= 0) {
+		close(p->lock);	/* drops the flock */
+		p->lock = -1;
 	}
 	return failed ? -1 : 0;
 }
