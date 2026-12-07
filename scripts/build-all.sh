@@ -340,6 +340,15 @@ step_gui() {
 	fi
 	echo "$ffsha  $DL/src/$ff.tar.xz" | sha256sum -c --quiet
 	[ -d "$WORK/$ff" ] || tar -C "$WORK" -xJf "$DL/src/$ff.tar.xz"
+	# the larger terminal fonts: Terminus (SIL OFL 1.1) from its BDF source, 1356 glyphs; Alpine's
+	# font-terminus has only the 256/512-glyph console cut (no « » „ “ … № €)
+	local tf=terminus-font-4.49.1 tfsha=d961c1b781627bf417f9b340693d64fc219e0113ad3a3af1a3424c7aa373ef79
+	if [ ! -f "$DL/src/$tf.tar.gz" ]; then
+		curl -fL -o "$DL/src/$tf.tar.gz.part" "https://downloads.sourceforge.net/project/terminus-font/terminus-font-4.49/$tf.tar.gz"
+		mv "$DL/src/$tf.tar.gz.part" "$DL/src/$tf.tar.gz"
+	fi
+	echo "$tfsha  $DL/src/$tf.tar.gz" | sha256sum -c --quiet
+	[ -d "$WORK/$tf" ] || tar -C "$WORK" -xzf "$DL/src/$tf.tar.gz"
 	# Zork I-III story files: MIT (Microsoft, 2025), github.com/historicalsource/zorkN COMPILED/
 	mkdir -p "$DL/src/zork" "$OUT/gui/if"
 	local z zsha
@@ -362,6 +371,10 @@ step_gui() {
 	ls -la "$OUT/gui/bin"
 	mkdir -p "$OUT/gui/fonts"
 	for s in 4x6 5x8 6x10; do python3 /repo/gui/e72shell/fonts/bdf2psf.py "$WORK/$ff/$s.bdf" "$OUT/gui/fonts/fixed-$s.psf"; done
+	for s in 6x12:12 8x14:14 8x16:16; do
+		python3 /repo/gui/e72shell/fonts/bdf2psf.py "$WORK/$tf/ter-u${s#*:}n.bdf" "$OUT/gui/fonts/terminus-${s%:*}.psf"
+	done
+	install -m 644 "$WORK/$tf/OFL.TXT" "$OUT/gui/fonts/terminus-OFL.txt"
 	mkdir -p "$OUT/gui/apps"
 	install -m 755 "$WORK/e72shell/e72shell" "$OUT/gui/"
 	install -m 644 /repo/gui/e72shell/apps/*.desktop "$OUT/gui/apps/"

@@ -7,6 +7,7 @@ ca-certificates ca-certificates-bundle
 
 # console
 nano tmux htop less mc ncurses-terminfo-base kbd kbd-misc font-terminus
+bash   # the terminal's shell: its line editor handles UTF-8 (the boot busybox 1.31 ash does not)
 
 # network: Wi-Fi (the `wifi` script), ssh client and server on demand, kexec
 wpa_supplicant iw dropbear openssh-client-default kexec-tools   # dropbear = ssh server; ssh/scp = OpenSSH

@@ -67,7 +67,7 @@ if [ -n "$G" ] && [ -x "$G/e72shell" ]; then
 	install -m 644 "$G"/apps/*.desktop "$S/usr/share/e72/apps/"
 	[ -f "$G/home.conf" ] && install -m 644 "$G/home.conf" "$S/usr/share/e72/home.conf"
 	[ -d "$G/lang" ] && install -d "$S/usr/share/e72/lang" && install -m 644 "$G"/lang/*.lang "$S/usr/share/e72/lang/"
-	[ -d "$G/fonts" ] && install -d "$S/usr/share/e72/fonts" && install -m 644 "$G"/fonts/*.psf "$S/usr/share/e72/fonts/"
+	[ -d "$G/fonts" ] && install -d "$S/usr/share/e72/fonts" && install -m 644 "$G"/fonts/*.psf "$G"/fonts/*.txt "$S/usr/share/e72/fonts/"
 	[ -d "$G/if" ] && install -d "$S/usr/share/games/if" && install -m 644 "$G"/if/* "$S/usr/share/games/if/"
 	# SDL2 with the e72fb driver (sdl/, used through e72-sdl) and freeware ScummVM games
 	[ -f "$G/sdl/libSDL2-2.0.so.0" ] && install -D -m 755 "$G/sdl/libSDL2-2.0.so.0" "$S/usr/lib/e72-sdl/libSDL2-2.0.so.0"
