@@ -412,6 +412,12 @@ static void v_data(char * b, size_t n) {
 }
 static void c_data(int d) { (void)d; data_on = !data_on; mobile_apply(); }
 static void v_apn(char * b, size_t n) { snprintf(b, n, "%s", apn); }
+static void apn_put(const char * u) {
+	size_t n = strlen(apn_ed);
+	if(!u[1] && apn_char((uint32_t)(unsigned char)u[0]) && n + 1 < sizeof(apn_ed)) { apn_ed[n] = u[0]; apn_ed[n + 1] = 0; }
+}
+static void apn_back(void) { size_t n = strlen(apn_ed); if(n) apn_ed[n - 1] = 0; }
+static const input_field_t apn_field = {apn_put, apn_back, true};
 static void e_apn(void) { snprintf(apn_ed, sizeof(apn_ed), "%s", apn); mode = S_APN; }
 static const srow_t r_net[] = {
 	{LV_SYMBOL_WIFI, "Wi-Fi", v_wifi, c_wifi, NULL},
@@ -863,6 +869,7 @@ void settings_key(const kev_t * ev) {
 			} else return;
 		}
 	} else if(mode == S_APN) {
+		if(input_key(ev, &apn_field)) { draw(); return; }
 		size_t n = strlen(apn_ed);
 		switch(ev->code) {
 		case LV_KEY_BACKSPACE: case LV_KEY_DEL: if(n) apn_ed[n - 1] = 0; break;

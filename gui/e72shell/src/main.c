@@ -122,6 +122,7 @@ void shell_show(int which) {
 	wifi_show(which == APP_WIFI);
 	settings_show(which == APP_SETTINGS);
 	sound_show(which == APP_SOUND);
+	sms_show(which == APP_SMS);
 	home_show(which == APP_HOME);
 }
 
@@ -130,6 +131,7 @@ void shell_launch(const app_t * a) {
 	if(!strcmp(a->builtin, "wifi")) { shell_show(APP_WIFI); return; }
 	if(!strcmp(a->builtin, "settings")) { shell_show(APP_SETTINGS); return; }
 	if(!strcmp(a->builtin, "sound")) { shell_show(APP_SOUND); return; }
+	if(!strcmp(a->builtin, "sms")) { shell_show(APP_SMS); return; }
 	if(a->builtin[0]) { shell_toast("%s: unknown built-in", a->name); return; }
 	if(a->terminal) { term_new(a->name, a->exec, a->cwd, a->trackpad, a->font, a->cpu); return; }
 	run_fullscreen(a);
@@ -161,6 +163,7 @@ static void dispatch(const kev_t * ev) {
 	else if(app == APP_TERM) term_key(ev);
 	else if(app == APP_SETTINGS) settings_key(ev);
 	else if(app == APP_SOUND) sound_key(ev);
+	else if(app == APP_SMS) sms_key(ev);
 	else if(app == APP_WIFI) { if(ev->code == K_CLOSE) shell_show(APP_HOME); else wifi_key(ev); }
 	else home_key(ev);
 }
@@ -229,6 +232,7 @@ int main(int argc, char ** argv) {
 	wifi_init(g_body);
 	settings_init(g_body);
 	sound_init(g_body);
+	sms_init(g_body);
 	ofn_init(scr);
 	shell_show(APP_HOME);
 	lv_obj_move_foreground(toast);

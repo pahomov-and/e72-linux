@@ -138,6 +138,10 @@ X-E72-Env=TERM=xterm-256color    ; extra variables
   **orange plug — cable plugged in, but no charging** (a fault: e.g. the charger is in high impedance),
   **green plug — charging is held at the limit** (Settings → Charge limit), orange % — 10 % or less.
 
+- **Unread messages** (`src/status.c`): a blue envelope with the count, hidden at 0. The count comes from
+  `/run/e72-phoned.state` (`unread N`, written by `utils/e72-phoned.c`), read every second. When it grows: the
+  toast "New message (N unread)" and the screen lights up.
+
 - **Mobile network** (`src/cell.c`): bars 0–4 + `2G`/`3G`.
   - The icon is visible only while the modem runtime is running (`/run/e72-mobile/state` exists, 3G boot).
   - Orange `x` — no network or the runtime is stopped.
@@ -197,6 +201,51 @@ X-E72-Env=TERM=xterm-256color    ; extra variables
 - After connecting: `udhcpc` (or `SIGUSR1` to an already running one — renew the address). If the clock is still 1970 —
   `ntpd -q` once.
 - WPA3-only networks: `key_mgmt SAE` (not tested on wl1251). WEP is not supported.
+
+## Text input (done, `src/input.c`)
+
+One input method for every text field of the shell: the terminal (so the shell, nano, mc and every
+console program), the Messages editor, the Wi-Fi password, the APN. Full-screen programs (games, DOSBox,
+ScummVM) read the keypad themselves and do not get it.
+
+- **Layout:** Shift+Space switches Latin ↔ Ukrainian as printed on the keys: `q w e r t y u i o p` →
+  `й ц у к е н г ш щ з`, `a s d f g h j k l` → `ф і в а п р о л д`, `z x c v b n m` → `я ч с м и т ь`,
+  `, . ; '` → `ж є ю х`, the key with no Latin letter (reported as `KEY_F7`, scan 0x35) → `б`. The status bar
+  shows an orange **UK** while it is on. A password and the APN stay Latin.
+- **Hold a key** (half a second): a strip of related characters pops up, its first one already chosen —
+  Left/Right: another, Enter or just the next key: keep, Esc: back to the typed letter.
+  Cyrillic: `і` → ї ы, `г` → ґ ѓ, `з` → ъ ѕ, `е` → ё э є, `у` → ў, `и` → ы ѝ, `ь` → ъ, `л` → љ, `н` → њ,
+  `д` → ђ џ, `к` → ќ, `ч` → ћ, `й` → ј; the keys `ж є ю х` → `, « »`, `. э …`, `; :`, `' ’ "`.
+  Latin: accented letters (`a` → á à â ä ã å ą ā æ, `c` ç ć č, `e` é è ê ë ę ě ē, `n` ñ ń ň, `o` ó ò ô ö õ ő ø œ,
+  `s` ś š ş ß, `u` ú ù û ü ů ű, `z` ź ż ž, and `d g i l r t y`), `,` → « » „, `.` → …. Shift = capitals
+  (Shift, then hold `s` = `Ї`).
+- **Sym** (the key `KEY_RIGHTALT`, tapped alone): a table of 70 symbols — `. , ? ! ' " ; : - _ ( ) [ ] { } < > / \
+  @ # $ % & * + = | ~ ^ \` « » „ “ ” ‘ ’ … – — • ° № € £ ¥ ₴ § © ® ™ ± × ÷ ¿ ¡ ² ³ ½ ¼ ¾ µ ¶ → ← ↑ ↓ ¢`;
+  arrows (or the trackpad) move, Enter types, Sym/Esc closes. Held together with a key, Sym is Fn as before
+  (the Fn key itself is `KEY_RIGHTCTRL`). In a password or the APN only the ASCII part.
+- The terminal starts **bash** when it is installed (Alpine package `bash`): its line editor shows UTF-8;
+  the boot busybox's ash prints `?` for it. Its fonts 6x12 / 8x14 / 8x16 are the full **Terminus** (SIL OFL
+  1.1, built from the BDF source, 1356 glyphs: Cyrillic, « » „ “ … № €; no ₴); Alpine's console Terminus has
+  256 glyphs.
+
+## Messages (done, `src/sms.c`, `utils/e72-phoned.c`)
+
+SMS through the modem firmware's SMS server. The daemon **e72-phoned** (started by the modem boot script) takes the
+incoming route, decodes messages (GSM 7-bit, UCS-2, concatenated) and stores one text file per message in
+`/var/lib/e72-phone/sms/` (`inbox/<n>.new` unread, `inbox/<n>.sms` read, `sent/`); it sends through its socket
+`/run/e72-phoned.sock` (`e72-phoned send <number> <text>` from a terminal).
+
+| Screen | Keys |
+|---|---|
+| Conversations (newest first, envelope = unread) | Up/Down, Enter: open, Call: reply, Menu: new message / delete, `n`: new, Esc: back |
+| Conversation (bubbles, the newest at the bottom; opening marks it read) | Up/Down, Fn+Up/Down: scroll, Call or Enter: reply, Menu: reply / delete |
+| Editor (number + text) | Call: send, Shift+Space: EN/UK layout, Up/Down: between the fields, Menu: send / layout / clear / discard, Esc: back (the draft stays) |
+
+- The hint line shows the layout and the length: `EN 23/160`, `UK 30/70`, `(2)` = parts (GSM 160/153, UCS-2 70/67).
+- Number field: the letter keys give their Fn character (`r t y f g h v b n m` = 1…0, `i` = `+`).
+- Typing in the text: see "Text input" above (layout, holding a key, Sym).
+- A sender given as a name (an operator's or a service's) cannot be answered.
+- Sending replies "Message sent" / "Not sent: …" in a toast without freezing the screen.
 
 ## Sound test (done, `src/sound.c`)
 

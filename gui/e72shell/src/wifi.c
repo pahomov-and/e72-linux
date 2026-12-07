@@ -340,7 +340,7 @@ static void reload(void) { refresh(); draw(); }
 /* ---------- password dialog ---------- */
 static net_t pw_net;
 
-static void pw_close(void) { lv_obj_delete(pwbox); pwbox = NULL; shell_hint(WIFI_HINT); }
+static void pw_close(void) { input_cancel(); lv_obj_delete(pwbox); pwbox = NULL; shell_hint(WIFI_HINT); }
 
 static void pw_open(const net_t * n) {
 	pw_net = *n;
@@ -430,7 +430,12 @@ static void connect_new(const net_t * n, const char * pw) {
 	reload();
 }
 
+static void pw_put(const char * u) { lv_textarea_add_text(pwta, u); }
+static void pw_back(void) { lv_textarea_delete_char(pwta); }
+static const input_field_t pw_field = {pw_put, pw_back, true};
+
 static void pw_key(const kev_t * ev) {
+	if(ev->code != '\t' && input_key(ev, &pw_field)) return;
 	switch(ev->code) {
 	case LV_KEY_ESC:
 		pw_close();

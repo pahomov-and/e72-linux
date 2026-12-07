@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
-/* Status bar: title | cellular (bars + 2G/3G), wifi (fan of arcs), volume, battery %, clock.
+/* Status bar: title | unread SMS (envelope + count) | cellular (bars + 2G/3G), wifi (fan of arcs), volume,
+ * battery %, clock.
  * The two radios look different on purpose: bars = mobile network, arcs = Wi-Fi.
  * 2G/3G is green while mobile data is connected (e72-gprsd), blue while it connects, orange when the
- * modem's SIM link is lost (e72rt, until reboot), a dim "off" in flight mode. */
+ * modem's SIM link is lost (e72rt, until reboot), a dim "off" in flight mode.
+ * Unread messages: /run/e72-phoned.state ("unread <n>", utils/e72-phoned.c), read every second; a rise
+ * shows a toast and wakes the screen. */
 #include "shell.h"
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -14,7 +17,8 @@
 #include <unistd.h>
 
 static lv_obj_t * title, * clock_l, * bat_l, * wifi_box, * wifi_arcs[3], * wifi_dot, * wifi_x;
-static lv_obj_t * cell_box, * cell_bars[4], * cell_l;
+static lv_obj_t * cell_box, * cell_bars[4], * cell_l, * sms_l, * layout_l;
+static int sms_seen = -1;
 int cell_poll(int * signal, int * gen);
 int cell_data(void);
 #define C_OFF lv_color_hex(0x3a434c)
@@ -94,6 +98,23 @@ static void update_battery(void) {
 	lv_obj_set_style_text_color(bat_l, c, 0);
 }
 
+static void update_sms(void) {
+	char st[32];
+	int n = 0;
+	read_str("/run/e72-phoned.state", st, sizeof(st));
+	if(sscanf(st, "unread %d", &n) != 1) n = 0;
+	if(n == sms_seen) return;
+	if(n > sms_seen && sms_seen >= 0) {
+		shell_toast("New message (%d unread)", n);
+		shell_wake_lights();
+	}
+	sms_seen = n;
+	char t[24];
+	snprintf(t, sizeof(t), LV_SYMBOL_ENVELOPE " %d", n);
+	lv_label_set_text(sms_l, t);
+	lv_obj_set_hidden(sms_l, n <= 0);
+}
+
 static void update_clock(lv_timer_t * t) {
 	(void)t;
 	time_t now = time(NULL);
@@ -104,7 +125,11 @@ static void update_clock(lv_timer_t * t) {
 	else strftime(buf, sizeof(buf), "%H:%M", &tm);
 	if(strcmp(buf, lv_label_get_text(clock_l))) lv_label_set_text(clock_l, buf);
 	update_battery();
+	update_sms();
 }
+
+/* the keyboard layout (input.c): "UK" while Ukrainian is on */
+void status_layout(bool uk) { lv_obj_set_hidden(layout_l, !uk); }
 
 void status_set_title(const char * t) { char b[96]; lv_label_set_text(title, tr_label(t, b, sizeof(b))); }
 
@@ -125,7 +150,18 @@ void status_create(lv_obj_t * parent) {
 	title = lv_label_create(bar);
 	lv_obj_set_flex_grow(title, 1);
 	lv_label_set_long_mode(title, LV_LABEL_LONG_MODE_DOTS);
+	lv_obj_set_height(title, lv_font_get_line_height(font_12));   /* one line: "..." instead of wrapping */
 	lv_label_set_text(title, "E72");
+
+	layout_l = lv_label_create(bar);
+	lv_obj_set_style_text_color(layout_l, C_WARN, 0);
+	lv_label_set_text(layout_l, "UK");
+	lv_obj_set_hidden(layout_l, true);
+
+	sms_l = lv_label_create(bar);
+	lv_obj_set_style_text_color(sms_l, C_ACCENT, 0);
+	lv_label_set_text(sms_l, "");
+	lv_obj_set_hidden(sms_l, true);
 
 	/* mobile network: rising bars + generation */
 	cell_box = lv_obj_create(bar);

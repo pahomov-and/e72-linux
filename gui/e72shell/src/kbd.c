@@ -55,6 +55,10 @@ static char sym2_letter(char c) {
 	return c;
 }
 
+/* for text fields with their own layout (sms.c): the letter on a key, its Fn character; 0 = none */
+char kbd_letter(int raw) { return raw >= 0 && raw < 128 ? ROWS[raw] : 0; }
+char kbd_fn_char(int raw) { char c = kbd_letter(raw); return c ? fn_letter(c) : 0; }
+
 static int mod_of(int kc) {
 	switch(kc) {
 	case KEY_LEFTSHIFT: return MOD_SHIFT;
@@ -98,6 +102,7 @@ static uint32_t translate(int kc, uint8_t m) {
 	case KEY_RIGHT: return LV_KEY_RIGHT;
 	case KEY_SPACE: return (m & MOD_FN) ? '\t' : ' ';
 	}
+	if(kc == KEY_F7) return K_BLANK;   /* not a one-touch key: the letter key printed only with б */
 	if(kc >= KEY_F1 && kc <= KEY_F8) return K_F1 + (kc - KEY_F1);
 	if(kc < 128 && ROWS[kc]) {
 		char c = ROWS[kc];
@@ -174,6 +179,7 @@ int kbd_fd(void) { return fd; }
 
 bool kbd_poll(kev_t * ev) {
 	struct input_event ie;
+	ev->repeat = 0;
 	while(fd >= 0 && read(fd, &ie, sizeof(ie)) == sizeof(ie)) {
 		if(ie.type == EV_MSC && ie.code == MSC_SCAN) { last_scan = ie.value; continue; }
 		if(ie.type != EV_KEY) continue;
@@ -183,7 +189,13 @@ bool kbd_poll(kev_t * ev) {
 			else if(ie.value == 0) {
 				held &= ~m;
 				if(mod_alone && last_mod_raw == kc) {
-					/* tapped alone: one-shot for the next key; tap again = cancel */
+					/* tapped alone: one-shot for the next key; tap again = cancel. The Sym key
+					 * (KEY_RIGHTALT) tapped alone opens the symbol table instead; held with a key
+					 * it is Fn, as the Fn key (KEY_RIGHTCTRL) */
+					if(kc == KEY_RIGHTALT) {
+						ev->code = K_SYM; ev->mods = 0; ev->raw = kc; ev->scan = last_scan;
+						return true;
+					}
 					sticky ^= m;
 					if(kc == KEY_LEFTALT) {   /* the menu key also opens menus */
 						ev->code = K_MENU; ev->mods = 0; ev->raw = kc; ev->scan = last_scan;
@@ -222,7 +234,7 @@ bool kbd_poll(kev_t * ev) {
 		uint32_t c = translate(kc, mods);
 		if(ie.value == 1) sticky = 0;         /* one-shot used (not by autorepeat) */
 		if(!c) continue;
-		ev->code = c; ev->mods = mods; ev->raw = kc; ev->scan = last_scan;
+		ev->code = c; ev->mods = mods; ev->raw = kc; ev->scan = last_scan; ev->repeat = ie.value == 2;
 		return true;
 	}
 	return false;

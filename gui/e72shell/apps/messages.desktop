@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Messages
+Comment=SMS: conversations, reply, new message (e72-phoned)
+Icon=mail
+X-E72-Builtin=sms
+Exec=true

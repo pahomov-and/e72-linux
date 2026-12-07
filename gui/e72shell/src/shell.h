@@ -32,6 +32,8 @@ enum {
 	K_PGUP = 0xE000, K_PGDN, K_MENU,
 	K_CLOSE,   /* red key held: close the current app */
 	K_VOLUP, K_VOLDN, K_VOICE,   /* the side keys (voice = mute) */
+	K_BLANK,   /* the key with no Latin letter on it (Cyrillic б), reported as KEY_F7 */
+	K_SYM,     /* the Sym key tapped alone (KEY_RIGHTALT; held with a key it is Fn): the symbol table */
 	K_F1 = 0xE010, /* .. K_F1+7: the one-touch keys */
 };
 typedef struct {
@@ -39,6 +41,7 @@ typedef struct {
 	uint8_t mods;    /* modifiers in effect (sticky or held) */
 	uint16_t raw;    /* linux keycode */
 	uint16_t scan;   /* keypad matrix scan code (MSC_SCAN); the navi centre is NAVI_SCAN */
+	uint8_t repeat;  /* 1 = autorepeat of a held key (the first one ~250 ms after the press) */
 } kev_t;
 #define NAVI_SCAN 60   /* row 7 col 4 in e72.dts (row_shift 3); the keyboard's Enter is 42 */
 int kbd_open(void);              /* finds the keypad, K_OFF on the tty */
@@ -101,7 +104,7 @@ int term_pollfds(struct pollfd * p, int max);
 void term_io(void);              /* read every pty, render the visible tab */
 
 /* ---- main.c ---- */
-enum { APP_HOME, APP_TERM, APP_WIFI, APP_SETTINGS, APP_SOUND };
+enum { APP_HOME, APP_TERM, APP_WIFI, APP_SETTINGS, APP_SOUND, APP_SMS };
 void shell_hint(const char * text);   /* bottom line; NULL hides it */
 
 /* ---- Wi-Fi manager (wifi.c) ---- */
@@ -137,6 +140,26 @@ void sound_init(lv_obj_t * parent);
 void sound_show(bool on);
 void sound_key(const kev_t * ev);
 
+/* ---- text input (input.c): layout EN/UK, holding a key for related characters, the Sym table ---- */
+typedef struct {
+	void (*put)(const char * utf8);   /* insert at the cursor */
+	void (*back)(void);               /* delete the character before the cursor */
+	bool latin;                       /* a password, an APN: Latin layout and ASCII symbols only */
+} input_field_t;
+bool input_key(const kev_t * ev, const input_field_t * f);   /* true = used (typed, a pop-up) */
+bool input_active(void);   /* a pop-up is open */
+void input_cancel(void);   /* close the pop-ups (leaving the field) */
+bool input_uk(void);
+void input_set_uk(bool on);
+void status_layout(bool uk);   /* status.c: "UK" in the bar */
+
+/* ---- Messages (sms.c): SMS through e72-phoned ---- */
+void sms_init(lv_obj_t * parent);
+void sms_show(bool on);
+void sms_key(const kev_t * ev);
+char kbd_letter(int raw);      /* kbd.c: the letter on a key, 0 = not a letter key */
+char kbd_fn_char(int raw);     /* kbd.c: its Fn character */
+
 /* ---- CPU frequency (cpu.c): the desktop's mode and the per-program one (X-E72-CPU) ---- */
 enum { CPU_KEEP, CPU_AUTO, CPU_LOW, CPU_MID, CPU_HIGH, CPU_NMODES };
 void cpu_init(void);
@@ -157,6 +180,8 @@ void shell_back(void);
 int cell_peek(int * signal, int * gen);   /* cell.c: last values, -1 = no modem runtime */   /* Esc from a built-in screen: where it was opened from */
 void home_show(bool on);
 void shell_toast(const char * fmt, ...);
+/* light up the screen and keyboard as a key press would (e72-lights reads the injected scan code) */
+void shell_wake_lights(void);
 void shell_launch(const app_t * a);
 void shell_quit(void);
 extern lv_obj_t * g_body;   /* area between the bars */

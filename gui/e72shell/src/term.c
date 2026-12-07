@@ -54,8 +54,11 @@ static tab_t tabs[MAXTABS];
 static int ntabs, cur;
 /* smallest first; the misc-fixed ones come with e72shell (gui/e72shell/fonts) */
 static const char * fonts[] = {"/usr/share/e72/fonts/fixed-4x6.psf", "/usr/share/e72/fonts/fixed-5x8.psf",
-                               "/usr/share/e72/fonts/fixed-6x10.psf", "/usr/share/consolefonts/ter-u12n.psf.gz",
-                               "/usr/share/consolefonts/ter-u14n.psf.gz", "/usr/share/consolefonts/ter-u16n.psf.gz"};
+                               "/usr/share/e72/fonts/fixed-6x10.psf", "/usr/share/e72/fonts/terminus-6x12.psf",
+                               "/usr/share/e72/fonts/terminus-8x14.psf", "/usr/share/e72/fonts/terminus-8x16.psf"};
+/* the full Terminus is built from source (1356 glyphs); without it, Alpine's console cut (256 glyphs) */
+static const char * fonts_alt[] = {NULL, NULL, NULL, "/usr/share/consolefonts/ter-u12n.psf.gz",
+                                   "/usr/share/consolefonts/ter-u14n.psf.gz", "/usr/share/consolefonts/ter-u16n.psf.gz"};
 static const char * fontname[] = {"4x6", "5x8", "6x10", "6x12", "8x14", "8x16"};
 #define NFONTS 6
 static psf_t fontc[NFONTS];         /* loaded on first use */
@@ -210,7 +213,7 @@ int term_font_index(const char * name) {
 
 static bool get_font(int i) {
 	if(i < 0 || i >= NFONTS) return false;
-	if(!fontok[i]) fontok[i] = psf_load(&fontc[i], fonts[i]);
+	if(!fontok[i]) fontok[i] = psf_load(&fontc[i], fonts[i]) || (fonts_alt[i] && psf_load(&fontc[i], fonts_alt[i]));
 	return fontok[i];
 }
 
@@ -307,7 +310,10 @@ bool term_new(const char * title, const char * cmd, const char * cwd, int trackp
 		if(!(cwd && cwd[0] && chdir(cwd) == 0) && h && chdir(h)) {}
 		signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGHUP, SIG_DFL); signal(SIGPIPE, SIG_DFL);
 		if(cmd) execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-		else execl("/bin/sh", "-sh", (char *)NULL);   /* login shell: /etc/profile */
+		/* login shell (/etc/profile): bash when installed (its line editor handles UTF-8: Cyrillic typed
+		 * through input.c shows as typed; the boot busybox's ash prints '?'), else sh */
+		else if(!access("/bin/bash", X_OK)) { setenv("SHELL", "/bin/bash", 1); execl("/bin/bash", "-bash", (char *)NULL); }
+		else execl("/bin/sh", "-sh", (char *)NULL);
 		_exit(127);
 	}
 	fcntl(t->fd, F_SETFL, fcntl(t->fd, F_GETFL) | O_NONBLOCK);
@@ -402,9 +408,24 @@ static void on_menu(int i) {
 	}
 }
 
+static void term_put(const char * u) {
+	if(!ntabs || tabs[cur].dead) return;
+	/* one UTF-8 character -> its code point for libvterm (which writes UTF-8 to the pty) */
+	const unsigned char * s = (const unsigned char *)u;
+	uint32_t c = *s++;
+	int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+	if(more) c &= 0x3f >> more;
+	while(more-- && (*s & 0xc0) == 0x80) c = c << 6 | (*s++ & 0x3f);
+	if(tabs[cur].scroll) { tabs[cur].scroll = 0; mark_all(); update_title(); }
+	vterm_keyboard_unichar(tabs[cur].vt, c, VTERM_MOD_NONE);
+}
+static void term_back(void) { if(ntabs && !tabs[cur].dead) vterm_keyboard_key(tabs[cur].vt, VTERM_KEY_BACKSPACE, VTERM_MOD_NONE); }
+static const input_field_t term_field = {term_put, term_back, false};
+
 void term_key(const kev_t * ev) {
 	if(!ntabs) return;
 	tab_t * t = &tabs[cur];
+	if(!t->dead && ev->code != K_MENU && ev->code != K_CLOSE && input_key(ev, &term_field)) return;
 	if(ev->code == K_MENU) {
 		static char fl[40];
 		snprintf(fl, sizeof(fl), LV_SYMBOL_SETTINGS "  &Font: %s", fontname[fonti]);
@@ -451,6 +472,7 @@ void term_key(const kev_t * ev) {
 }
 
 void term_show(bool on) {
+	if(visible && !on) input_cancel();
 	visible = on;
 	lv_obj_set_hidden(canvas, !on);
 	if(on) { mark_all(); update_title(); shell_hint(NULL); if(ntabs) { ofn_set_active(tabs[cur].trackpad); cpu_set_active(tabs[cur].cpu); } }

@@ -5,8 +5,8 @@
  *
  * usage: e72key TOKEN...   text 'hello', or {name}: {enter} {up} {down} {left}
  *        {right} {esc} {bs} {tab}=call key {del}/{end}=end key {menu} {shift}
- *        {fn} {ctrl} {sym} {f1}..{f8} {space}  {sleep:0.5}  {hold:end:1.2}
- *        side keys: {volup} {voldn} {voice}
+ *        {fn} {ctrl} {sym} (the Sym key) {rsoft} (right softkey) {f1}..{f8} {space}  {sleep:0.5}  {hold:end:1.2}
+ *        side keys: {volup} {voldn} {voice}; {hold:<key>:<s>} holds any of these or a letter / , . ; '
  * example: e72key '{menu}' t 'ls -la' '{enter}' */
 #include <dirent.h>
 #include <fcntl.h>
@@ -22,8 +22,8 @@ static int fd;
 enum { VOLUP = 1000, VOLDN, VOICE };   /* side keys, see side() */
 static const struct { const char * n; int k; } names[] = {
 	{"esc", 1}, {"bs", 14}, {"tab", 15}, {"enter", 28}, {"ctrl", 29}, {"shift", 42}, {"menu", 56},
-	{"space", 57}, {"fn", 100}, {"up", 103}, {"left", 105}, {"right", 106}, {"down", 108},
-	{"end", 107}, {"del", 107}, {"sym", 125}, {"f1", 59}, {"f2", 60}, {"f3", 61}, {"f4", 62},
+	{"space", 57}, {"fn", 97}, {"up", 103}, {"left", 105}, {"right", 106}, {"down", 108},
+	{"end", 107}, {"del", 107}, {"sym", 100}, {"rsoft", 125}, {"f1", 59}, {"f2", 60}, {"f3", 61}, {"f4", 62},
 	{"f5", 63}, {"f6", 64}, {"f7", 65}, {"f8", 66},
 	{"volup", VOLUP}, {"voldn", VOLDN}, {"voice", VOICE},
 };
@@ -66,6 +66,10 @@ static int punct(char c) { return c == ';' ? 39 : c == '\'' ? 40 : c == ',' ? 51
 static int name_key(const char * n, size_t len) {
 	for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
 		if(strlen(names[i].n) == len && !strncmp(names[i].n, n, len)) return names[i].k;
+	if(len == 1) {   /* a letter or , . ; ' key, e.g. {hold:s:0.8} */
+		int k = letter(*n);
+		return k >= 0 ? k : punct(*n);
+	}
 	return -1;
 }
 
@@ -78,7 +82,7 @@ static int type_char(char c) {
 	if(c == ':') { tap(42); tap(39); return 0; }
 	if((p = strchr(fnsym, c))) {
 		char kc = fnkey[p - fnsym];
-		tap(100);
+		tap(97);   /* Fn (KEY_RIGHTCTRL); KEY_RIGHTALT is the Sym key */
 		tap(letter(kc) >= 0 ? letter(kc) : punct(kc));
 		return 0;
 	}

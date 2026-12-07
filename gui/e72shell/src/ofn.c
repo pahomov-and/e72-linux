@@ -246,7 +246,7 @@ int ofn_idle_ms(void) {
 	return lv_tick_get() - last_motion < 1000 ? 15 : 40;
 }
 
-static void wake_lights(void) {
+void shell_wake_lights(void) {
 	uint32_t now = lv_tick_get();
 	if(now - last_wake < 800) return;
 	last_wake = now;
@@ -267,7 +267,7 @@ static void motion(int dx, int dy, void (*key)(uint32_t)) {
 	static int nlog;
 	if(logf && nlog++ < 3000) { fprintf(logf, "%u %4d %4d\n", lv_tick_get(), dx, dy); fflush(logf); }
 	last_motion = lv_tick_get();
-	wake_lights();
+	shell_wake_lights();
 	if(mode == OFN_POINTER) {
 		/* 1:1 for fine moves, faster for quick slides */
 		int ad = abs(dx) > abs(dy) ? abs(dx) : abs(dy), k = ad > 8 ? 3 : ad > 4 ? 2 : 1;
