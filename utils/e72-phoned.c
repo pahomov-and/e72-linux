@@ -13,7 +13,8 @@
  * 8- and 16-bit references) and stored, then SMS_GSM_RECEIVED_PP_REPORT_REQ acknowledges it to the
  * network (an error report when the message could not be stored, so the network retries later).
  * Send: SMS_MESSAGE_SEND_REQ with an SMS_GSM_TPDU sub block (the pre-9.1 layout), split into
- * concatenated parts when needed; the service centre comes from the SIM.
+ * concatenated parts when needed; the service centre comes from the SIM. The server first asks object
+ * 0x07 for MO SMS control on the SIM toolkit resource (0x5a); the daemon allows every message.
  *
  * Storage (one text file per message: header lines, an empty line, the UTF-8 text):
  *   /var/lib/e72-phone/sms/inbox/<time>-<n>.new   unread received message ("from:", "date:")
@@ -36,6 +37,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,11 +88,17 @@
 #define SMS_CAUSE_TYPE_GSM 0x01
 #define SMS_GSM_ERR_MEMORY_CAPACITY_EXC 0x16
 #define SMS_ROUTE_CS_PREF 0x03
+/* SIM toolkit resource: the SMS server asks its client (object 0x07, Symbian's SAT client in the
+ * firmware state, now us) for MO SMS control before every send */
+#define PN_ATK 0x5a
+#define ATK_SMS_CONTROL_REQ 0x35
+#define ATK_SMS_CONTROL_RESP 0x36
 
 #define MAX_PARTS 10
 #define TEXT_MAX (MAX_PARTS * 160 * 4 + 1)	/* UTF-8 of the longest message we send or join */
 
 static int pn = -1;		/* Phonet socket, object 0x07 */
+static int sms_obj = -1;	/* the SMS server's Phonet object, learnt from its first reply */
 static uint8_t tid = 1;
 static int foreground;
 static volatile sig_atomic_t quit;
@@ -361,9 +369,9 @@ static size_t addr_encode(const char *num, uint8_t *d, size_t sz)
 			return 0;
 		unsigned v = k - "0123456789*#abc";
 		if (i & 1)
-			d[2 + i / 2] |= v << 4;
+			d[2 + i / 2] = (d[2 + i / 2] & 0x0f) | v << 4;
 		else
-			d[2 + i / 2] = v | 0xf0;
+			d[2 + i / 2] = v | 0xf0;	/* the filler nibble stays only after an odd count */
 	}
 	return 2 + (n + 1) / 2;
 }
@@ -416,8 +424,14 @@ static ssize_t request(uint8_t *m, size_t n, uint8_t resp, uint8_t *r, size_t rs
 		ssize_t k = recvfrom(pn, r, rsz, 0, (void *)&from, &fl);
 		if (k < 2)
 			continue;
-		if (from.spn_resource == PN_SMS && r[0] == m[0] && r[1] == resp)
+		/* the SMS server answers some requests (SMS_MESSAGE_SEND_REQ) with another resource
+		 * byte (0x5a seen): match its object, the transaction id and the message id */
+		if (r[0] == m[0] && r[1] == resp &&
+		    (from.spn_resource == PN_SMS || (from.spn_dev == 0 && from.spn_obj == sms_obj))) {
+			if (from.spn_resource == PN_SMS && from.spn_dev == 0)
+				sms_obj = from.spn_obj;
 			return k;
+		}
 		handle_isi(r, k, &from);
 	}
 }
@@ -623,11 +637,37 @@ static void routing_ntf(const uint8_t *m, size_t n)
 	deliver_report(deliver(tpdu, tlen) == 0);
 }
 
+/* MO SMS control (3GPP 31.111 7.3.2) asked by the SMS server: tid, 0x35, ?, sub block count, sub blocks
+ * 0xc0 with the destination (01) and service centre (02) addresses. The answer: tid, 0x36, result,
+ * sub block count; the server (c6406114/c64080a4 in 091.003) reads result 1 as "not allowed" (cause
+ * SMS_ERR_SAT_MO_CONTROL_REJECT), 2 as "allowed with modifications" (new addresses in 0xc0 sub
+ * blocks), anything else as allowed. Without an answer the send hangs and every later one is refused
+ * with SMS_ERR_PP_RESERVED until the modem restarts. */
+static void atk_sms_control(const uint8_t *m, const struct sockaddr_pn *from)
+{
+	uint8_t r[] = {m[0], ATK_SMS_CONTROL_RESP, 0x00 /* allowed, not modified */, 0};
+	struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = from->spn_dev, .spn_obj = from->spn_obj,
+				 .spn_resource = PN_ATK};
+	if (sendto(pn, r, sizeof(r), 0, (void *)&to, sizeof(to)) < 0)
+		logf_("MO SMS control answer: %s", strerror(errno));
+	else
+		logf_("MO SMS control: allowed");
+}
+
 static void handle_isi(const uint8_t *m, ssize_t n, const struct sockaddr_pn *from)
 {
+	if (from->spn_resource == PN_ATK && n >= 2 && m[1] == ATK_SMS_CONTROL_REQ) {
+		atk_sms_control(m, from);
+		return;
+	}
+	if (from->spn_resource == PN_SMS && from->spn_dev == 0 && sms_obj < 0)
+		sms_obj = from->spn_obj;
 	if (from->spn_resource != PN_SMS || n < 2) {
-		logf_("message from %02x:%02x resource %02x ignored", from->spn_dev, from->spn_obj,
-		      from->spn_resource);
+		char hx[3 * 48 + 1] = "";
+		for (ssize_t i = 0; i < n && i < 48; i++)
+			snprintf(hx + 3 * i, 4, " %02x", m[i]);
+		logf_("message from %02x:%02x resource %02x ignored (%zd bytes:%s)", from->spn_dev, from->spn_obj,
+		      from->spn_resource, n, hx);
 		return;
 	}
 	switch (m[1]) {
@@ -939,6 +979,7 @@ int main(int argc, char **argv)
 	uint8_t rq[] = {0, SMS_PP_ROUTING_REQ, 0x01, 1, SMS_GSM_ROUTING, 8, 0x06, 0x06, 0, 0, 0, 0}, r[64];
 	ssize_t k = request(rq, sizeof(rq), SMS_PP_ROUTING_RESP, r, sizeof(r), 3000);
 	logf_("routing: %s %02x", k >= 3 ? "response" : "no response", k >= 3 ? r[2] : 0);
+	bool routed = k >= 3;	/* at boot phonet0 may not be up yet: asked again every minute */
 
 	int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	if (in >= 0 && inotify_add_watch(in, SMS_DIR "/inbox", IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE) < 0) {
@@ -948,8 +989,16 @@ int main(int argc, char **argv)
 	while (!quit) {
 		struct pollfd p[3] = {{.fd = pn, .events = POLLIN}, {.fd = ctl, .events = POLLIN},
 				      {.fd = in, .events = POLLIN}};
-		if (poll(p, 3, 60000) < 0)
+		int pr = poll(p, 3, 60000);
+		if (pr < 0)
 			continue;
+		if (!pr && !routed) {
+			k = request(rq, sizeof(rq), SMS_PP_ROUTING_RESP, r, sizeof(r), 3000);
+			routed = k >= 3;
+			if (routed)
+				logf_("routing: response %02x", r[2]);
+			continue;
+		}
 		if (p[2].revents & POLLIN) {
 			char ev[1024];
 			while (read(in, ev, sizeof(ev)) > 0)
