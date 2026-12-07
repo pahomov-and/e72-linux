@@ -13,6 +13,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 VAR="$(readlink -m "${E72_VAR:-$HERE/../../var}")"
+PRIVATE="$(readlink -m "${E72_PRIVATE:-$HERE/../../private}")"
 OUT="$VAR/out"
 TAR="$OUT/rootfs/e72-rootfs.tar.gz"
 T="${1:?usage: mksd.sh /dev/sdX [FAT size]}"
@@ -69,8 +70,28 @@ fi
 # --- p1: what Symbian / LinuxE72 need ---
 sudo mount -o uid="$(id -u)",gid="$(id -g)" "/dev/$name${p}1" "$M/fat"
 echo ">> Image, e72.dtb, *.sis → p1"
-cp "$OUT/Image" "$OUT/e72.dtb" "$OUT"/linuxe72.sis "$OUT"/e72logs.sis "$OUT"/e72dump.sis "$M/fat/"
-( cd "$OUT" && sha256sum Image e72.dtb ) > "$M/fat/SHA256SUMS.txt"
+KERNEL="${KERNEL:-std}"
+case "$KERNEL" in
+	std) cp "$OUT/Image" "$OUT/e72.dtb" "$M/fat/" ;;
+	cell)
+		[ -s "$OUT/cell/Image" ] || { echo "no $OUT/cell/Image: run ./build.sh cell"; exit 1; }
+		cp "$OUT/cell/Image" "$M/fat/Image"
+		cp "$OUT/cell/e72-3g.dtb" "$M/fat/e72.dtb"
+		cp "$OUT/Image" "$M/fat/Image.std"
+		cp "$OUT/e72.dtb" "$M/fat/e72.dtb.std" ;;
+	*) echo "KERNEL=$KERNEL: expected std or cell"; exit 1 ;;
+esac
+cp "$OUT"/linuxe72.sis "$OUT"/e72logs.sis "$OUT"/e72dump.sis "$M/fat/"
+( cd "$M/fat" && sha256sum Image e72.dtb ) > "$M/fat/SHA256SUMS.txt"   # what is on the card (std or cell)
+
+# --- p1: E:\linux --- the mobile runtime and the boot hook (docs/mobile.md, «На телефоне»)
+echo ">> linux/boot.sh, linux/cell → p1"
+L="$M/fat/linux"
+mkdir -p "$L/cell"
+install -m 644 "$HERE/card/linux/boot.sh" "$L/boot.sh"
+( cd "$OUT/cell" && tar -cf - --exclude=Image --exclude='*.dtb' . ) | sudo tar -C "$L/cell" -xf -
+[ -f "$PRIVATE/cell/imei" ] && sudo cp "$PRIVATE/cell/imei" "$L/cell/imei"
+[ -f "$HOME/.ssh/id_rsa.pub" ] && sudo cp "$HOME/.ssh/id_rsa.pub" "$L/authorized_keys"
 
 echo ">> sync (may take a minute)"
 sync

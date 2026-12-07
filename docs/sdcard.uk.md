@@ -34,7 +34,22 @@ lsblk -o NAME,SIZE,MODEL,TRAN,RM        # знайти карту: RM=1, пра�
 rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 ГіБ + p2 ext4 решта
 rootfs/mksd.sh /dev/sdX 8GiB            # інший розмір FAT
 SWAP_SIZE=0 rootfs/mksd.sh /dev/sdX     # без swapfile
+KERNEL=cell rootfs/mksd.sh /dev/sdX     # типово завантажується cell (3G) ядро
 ```
+
+Скрипт пише все, що потрібно телефону, без ручного копіювання:
+
+| На карті | Звідки |
+|---|---|
+| `Image`, `e72.dtb` | звичайна збірка (`KERNEL=std`, типово) або cell-збірка з `KERNEL=cell` (тоді звичайні копії йдуть як `Image.std` / `e72.dtb.std`) |
+| `linuxe72.sis`, `e72logs.sis`, `e72dump.sis` | `out/` |
+| `linux/boot.sh`, `linux/cell/` (e72rt, модулі, звук, скрипти — все з `out/cell` крім її `Image` і dtb) | `out/cell`, `rootfs/card/linux/boot.sh` |
+| `linux/cell/imei` | `private/cell/imei` (якщо є) |
+| `linux/authorized_keys` | `~/.ssh/id_rsa.pub` (якщо є) |
+
+FW і MAC Wi-Fi та буфери звуку записує сам завантажувач при першому завантаженні (див. «Що завантажувач бере
+від Symbian» нижче). Після нової карти: знову встановіть `linuxe72.sis` у C: (startup item вказує
+`c:\sys\bin\…`) і напишіть `autoboot`, якщо хочете dual boot.
 
 Захист у скрипті: лише цілий знімний диск, не розділ, не диск із коренем системи. Перед стиранням потрібно ввести ім'я
 пристрою. Розділи карти, змонтовані на хості, скрипт відмонтовує сам.

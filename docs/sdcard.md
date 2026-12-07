@@ -34,7 +34,22 @@ lsblk -o NAME,SIZE,MODEL,TRAN,RM        # find the card: RM=1, the right size
 rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 GiB + p2 ext4 the rest
 rootfs/mksd.sh /dev/sdX 8GiB            # a different FAT size
 SWAP_SIZE=0 rootfs/mksd.sh /dev/sdX     # without swapfile
+KERNEL=cell rootfs/mksd.sh /dev/sdX     # boot the cell (3G) kernel by default
 ```
+
+The script writes everything the phone needs, no manual copying:
+
+| On the card | From |
+|---|---|
+| `Image`, `e72.dtb` | the normal build (`KERNEL=std`, the default) or the cell build with `KERNEL=cell` (then the normal copies go as `Image.std` / `e72.dtb.std`) |
+| `linuxe72.sis`, `e72logs.sis`, `e72dump.sis` | `out/` |
+| `linux/boot.sh`, `linux/cell/` (e72rt, modules, sound, scripts — everything from `out/cell` but its `Image` and dtbs) | `out/cell`, `rootfs/card/linux/boot.sh` |
+| `linux/cell/imei` | `private/cell/imei` (if it exists) |
+| `linux/authorized_keys` | `~/.ssh/id_rsa.pub` (if it exists) |
+
+The WLAN firmware, the MAC and the audio buffers are still written by the loader itself on the first boot
+(see «What the loader takes from Symbian» below). After a fresh card: install `linuxe72.sis` into C: again
+(the startup item names `c:\sys\bin\…`) and write `autoboot` if you want dual boot.
 
 Safeguards in the script: only a whole removable disk, not a partition, not the disk holding the system root. Before erasing you must type the device
 name. Card partitions mounted on the host are unmounted by the script itself.
