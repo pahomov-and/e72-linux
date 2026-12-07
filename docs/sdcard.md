@@ -116,3 +116,10 @@ the file is missing), so no RAM dump and no PC step is needed:
 
 `E:\boot.log` shows each step (`wlan:`, `audio:`, `radio:`). The WLAN and audio searches have been checked
 against a RAM dump of this firmware, not yet on a phone run.
+
+## After writing a new card (checked 2026-12-07)
+
+- ssh: the card has a new dropbear host key, so the host warns "REMOTE HOST IDENTIFICATION HAS CHANGED";
+  remove the old line for the phone's address from `~/.ssh/known_hosts`.
+- Wi-Fi networks are not on a new card: `wifi '<SSID>' '<password>'` once.
+- The first boot on a new card brought mobile data up without any reply (RX 0); after a reboot it worked.
