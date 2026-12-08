@@ -1,0 +1,543 @@
+e72-linux: the E72 input method in the framebuffer frontend, as in e72shell's text fields
+
+- holding a key (450 ms): a strip of related characters (other Cyrillic languages, accented Latin,
+  punctuation), the first one chosen; Left/Right, Enter, Esc (left softkey) undoes
+- Sym tapped alone (e72fb sends it as the Menu key): a table of 70 symbols
+- a key with related characters does not repeat
+- the URL bar and the page's form fields both go through it (fbtk/e72ime.c)
+
+--- a/frontends/framebuffer/fbtk.h
++++ b/frontends/framebuffer/fbtk.h
+@@ -209,6 +209,23 @@
+  */
+ int fbtk_keycode_to_ucs4(int code, fbtk_modifier_type mods);
+ 
++/** e72-linux: where the input method types (fbtk/e72ime.c): put a character (false = the
++ * target did not take it), delete the one before the cursor */
++struct e72ime_target {
++	bool (*put)(void *ctx, uint32_t ucs4);
++	void (*back)(void *ctx);
++	void *ctx;
++};
++
++/** e72-linux: the input method's pop-ups go on the root of this widget */
++void e72ime_init(fbtk_widget_t *widget);
++
++/** e72-linux: a pop-up of the input method is open */
++bool e72ime_active(void);
++
++/** e72-linux: a key for a text target; true = the input method handled it */
++bool e72ime_key(nsfb_event_t *event, fbtk_modifier_type mods, const struct e72ime_target *t);
++
+ /** e72-linux: Ukrainian layout on (Shift+Space switches it) */
+ extern bool fbtk_layout_uk;
+ 
+--- a/frontends/framebuffer/fbtk/text.c
++++ b/frontends/framebuffer/fbtk/text.c
+@@ -293,6 +293,71 @@
+ 	}
+ }
+ 
++/* e72-linux: the text changed outside text_input (the input method): width, caret, redraw */
++static void
++text_changed(fbtk_widget_t *widget)
++{
++	plot_font_style_t font_style;
++	int fh, border;
++
++	fb_text_font_style(widget, &fh, &border, &font_style);
++	fb_font_width(&font_style, widget->u.text.text,
++			widget->u.text.len, &widget->u.text.width);
++	fb_font_width(&font_style, widget->u.text.text,
++			widget->u.text.idx, &widget->u.text.idx_offset);
++	fbtk_set_caret(widget, true,
++			widget->u.text.idx_offset + border,
++			border,
++			widget->height - border - border,
++			fb_text_input_remove_caret_cb);
++	fbtk_request_redraw(widget);
++}
++
++/* e72-linux: a character as UTF-8 at the cursor */
++static bool
++text_put(void *ctx, uint32_t ucs4)
++{
++	fbtk_widget_t *widget = ctx;
++	char u[6];
++	size_t n = utf8_from_ucs4(ucs4, u);
++	char *temp;
++
++	if (widget->u.text.text == NULL)
++		widget->u.text.text = calloc(1, 1);
++	temp = realloc(widget->u.text.text, widget->u.text.len + n + 1);
++	if (temp == NULL)
++		return false;
++	widget->u.text.text = temp;
++	memmove(widget->u.text.text + widget->u.text.idx + n,
++			widget->u.text.text + widget->u.text.idx,
++			widget->u.text.len - widget->u.text.idx);
++	memcpy(widget->u.text.text + widget->u.text.idx, u, n);
++	widget->u.text.idx += n;
++	widget->u.text.len += n;
++	widget->u.text.text[widget->u.text.len] = '\0';
++	text_changed(widget);
++	return true;
++}
++
++/* e72-linux: delete the character before the cursor */
++static void
++text_back(void *ctx)
++{
++	fbtk_widget_t *widget = ctx;
++	size_t prev;
++
++	if (widget->u.text.text == NULL || widget->u.text.idx <= 0)
++		return;
++	prev = utf8_prev(widget->u.text.text, widget->u.text.idx);
++	memmove(widget->u.text.text + prev,
++			widget->u.text.text + widget->u.text.idx,
++			widget->u.text.len - widget->u.text.idx);
++	widget->u.text.len -= widget->u.text.idx - prev;
++	widget->u.text.idx = prev;
++	widget->u.text.text[widget->u.text.len] = 0;
++	text_changed(widget);
++}
++
+ /** Routine called when text events occour in writeable widget.
+  *
+  * @param widget The widget reciving input events.
+@@ -322,6 +387,14 @@
+ 
+ 	value = cbi->event->value.keycode;
+ 
++	/* e72-linux: characters, related characters, symbols: the input method */
++	{
++		struct e72ime_target t = { text_put, text_back, widget };
++
++		if (e72ime_key(cbi->event, modifier, &t))
++			return 0;
++	}
++
+ 	if (cbi->event->type != NSFB_EVENT_KEY_DOWN) {
+ 		switch (value) {
+ 		case NSFB_KEY_RSHIFT:
+--- a/frontends/framebuffer/gui.c
++++ b/frontends/framebuffer/gui.c
+@@ -847,6 +847,23 @@
+ }
+ 
+ 
++/* e72-linux: the input method types into the page (a focused form field) */
++static bool
++fb_ime_put(void *ctx, uint32_t ucs4)
++{
++	struct gui_window *gw = ctx;
++
++	return browser_window_key_press(gw->bw, ucs4);
++}
++
++static void
++fb_ime_back(void *ctx)
++{
++	struct gui_window *gw = ctx;
++
++	browser_window_key_press(gw->bw, NS_KEY_DELETE_LEFT);
++}
++
+ static int
+ fb_browser_window_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
+ {
+@@ -856,6 +873,14 @@
+ 
+ 	NSLOG(netsurf, INFO, "got value %d", cbi->event->value.keycode);
+ 
++	/* e72-linux: characters, related characters, symbols: the input method */
++	{
++		struct e72ime_target t = { fb_ime_put, fb_ime_back, gw };
++
++		if (e72ime_key(cbi->event, modifier, &t))
++			return 0;
++	}
++
+ 	switch (cbi->event->type) {
+ 	case NSFB_EVENT_KEY_DOWN:
+ 		switch (cbi->event->value.keycode) {
+@@ -2306,6 +2331,7 @@
+ 		die("Unable to initialise the font system");
+ 
+ 	fbtk = fbtk_init(nsfb);
++	e72ime_init(fbtk);
+ 
+ 	fbtk_enable_oskb(fbtk);
+ 
+--- a/frontends/framebuffer/Makefile
++++ b/frontends/framebuffer/Makefile
+@@ -177,7 +177,7 @@
+ 
+ # toolkit sources
+ S_FRAMEBUFFER_FBTK := fbtk.c event.c fill.c bitmap.c user.c window.c 	\
+-	text.c scroll.c osk.c 
++	text.c scroll.c osk.c e72ime.c 
+ 
+ S_FRONTEND += font_$(NETSURF_FB_FONTLIB).c
+ 
+--- /dev/null
++++ b/frontends/framebuffer/fbtk/e72ime.c
+@@ -0,0 +1,357 @@
++/*
++ * e72-linux: the E72 input method for the framebuffer frontend, the same as in e72shell's
++ * text fields (gui/e72shell/src/input.c), for the URL bar and the page's text fields.
++ *
++ * - Layout: Shift+Space switches Latin <-> Ukrainian as printed on the keys (fbtk_keycode_to_ucs4).
++ * - Holding a key (HOLD_MS): a strip of related characters pops up (other Cyrillic languages,
++ *   accented Latin letters, punctuation), the first one already chosen: Left/Right another,
++ *   Enter or the next key keeps it (that key then works as usual), Esc (left softkey) puts back
++ *   the letter typed on the press. A key with related characters does not repeat.
++ * - Sym (tapped alone; e72fb sends it as the Menu key): a table of symbols; arrows move, Enter
++ *   types the symbol, Sym, Esc or Backspace closes it.
++ *
++ * Licensed under the GNU General Public License, version 2 (as NetSurf).
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <limits.h>
++
++#include <libnsfb.h>
++#include <libnsfb_plot.h>
++#include <libnsfb_event.h>
++
++#include "utils/utf8.h"
++#include "netsurf/keypress.h"
++
++#include "framebuffer/gui.h"
++#include "framebuffer/fbtk.h"
++#include "framebuffer/schedule.h"
++
++#include "widget.h"
++
++#define HOLD_MS 450
++#define POP_MAX 12
++#define SYM_COLS 10
++
++#define C_BG	0xff302a26	/* 0xAABBGGRR */
++#define C_FG	0xffffffff
++#define C_DIM	0xffa09890
++#define C_SEL	0xffd08a3a
++
++/* related characters: lower and upper case variants of a lower case base */
++static const struct { uint32_t base; const char *lower, *upper; } alts[] = {
++	/* Cyrillic: Ukrainian first, then Russian, Belarusian, Serbian, Macedonian, Bulgarian */
++	{0x456, "їы", "ЇЫ"}, {0x433, "ґѓ", "ҐЃ"}, {0x437, "ъѕ", "ЪЅ"}, {0x435, "ёэє", "ЁЭЄ"},
++	{0x443, "ў", "Ў"}, {0x438, "ыѝ", "ЫЍ"}, {0x44c, "ъ", "Ъ"}, {0x43b, "љ", "Љ"}, {0x43d, "њ", "Њ"},
++	{0x434, "ђџ", "ЂЏ"}, {0x43a, "ќ", "Ќ"}, {0x447, "ћ", "Ћ"}, {0x439, "ј", "Ј"},
++	{0x436, ",«»", ",«»"}, {0x454, ".э…", ".Э…"}, {0x44e, ";:", ";:"}, {0x445, "'’\"", "'’\""},
++	/* Latin */
++	{'a', "áàâäãåąāæ", "ÁÀÂÄÃÅĄĀÆ"}, {'c', "çćč", "ÇĆČ"}, {'d', "ďđ", "ĎĐ"}, {'e', "éèêëęěē", "ÉÈÊËĘĚĒ"},
++	{'g', "ğ", "Ğ"}, {'i', "íìîïı", "ÍÌÎÏİ"}, {'l', "łľ", "ŁĽ"}, {'n', "ñńň", "ÑŃŇ"},
++	{'o', "óòôöõőøœ", "ÓÒÔÖÕŐØŒ"}, {'r', "ř", "Ř"}, {'s', "śšşß", "ŚŠŞß"}, {'t', "ťţ", "ŤŢ"},
++	{'u', "úùûüůű", "ÚÙÛÜŮŰ"}, {'y', "ýÿ", "ÝŸ"}, {'z', "źżž", "ŹŻŽ"},
++	{',', "«»„", "«»„"}, {'.', "…", "…"}, {';', ":", ":"}, {'\'', "’\"`", "’\"`"},
++};
++
++static const char *const syms[] = {
++	".", ",", "?", "!", "'", "\"", ";", ":", "-", "_",
++	"(", ")", "[", "]", "{", "}", "<", ">", "/", "\\",
++	"@", "#", "$", "%", "&", "*", "+", "=", "|", "~",
++	"^", "`", "«", "»", "„", "“", "”", "‘", "’", "…",
++	"–", "—", "•", "°", "№", "€", "£", "¥", "₴", "§",
++	"©", "®", "™", "±", "×", "÷", "¿", "¡", "²", "³",
++	"½", "¼", "¾", "µ", "¶", "→", "←", "↑", "↓", "¢",
++};
++#define NSYM ((int)(sizeof(syms) / sizeof(syms[0])))
++
++static uint32_t to_lower(uint32_t c)
++{
++	if (c >= 'A' && c <= 'Z')
++		return c + 32;
++	if (c >= 0x410 && c <= 0x42f)
++		return c + 0x20;
++	if (c >= 0x400 && c <= 0x40f)
++		return c + 0x50;
++	if (c == 0x490)
++		return 0x491;
++	return c;
++}
++
++static int alt_find(uint32_t c)
++{
++	uint32_t l = to_lower(c);
++	unsigned i;
++
++	for (i = 0; i < sizeof(alts) / sizeof(alts[0]); i++)
++		if (alts[i].base == l)
++			return (int)i;
++	return -1;
++}
++
++static fbtk_widget_t *root;
++
++static struct {
++	fbtk_widget_t *win;
++	uint32_t item[POP_MAX];
++	int n, sel;
++	struct e72ime_target t;
++} pop;
++
++static struct {
++	fbtk_widget_t *win;
++	int sel;
++	struct e72ime_target t;
++} sym;
++
++static struct {
++	int code;
++	uint32_t cp;	/* what the press typed, 0 = nothing */
++	bool down, done;
++	struct e72ime_target t;
++} press = { .code = -1 };
++
++static void close_win(fbtk_widget_t **w)
++{
++	if (*w == NULL)
++		return;
++	fbtk_destroy_widget(*w);
++	*w = NULL;
++	fbtk_request_redraw(root);
++}
++
++/* a box at the bottom, above the status bar */
++static fbtk_widget_t *box(int w, int h)
++{
++	int rw = fbtk_get_width(root), rh = fbtk_get_height(root);
++	fbtk_widget_t *win = fbtk_create_window(root, (rw - w) / 2, rh - h - 24, w, h, C_BG);
++
++	fbtk_set_zorder(win, INT_MIN);
++	fbtk_set_mapping(win, true);
++	return win;
++}
++
++static void cell(fbtk_widget_t *win, int x, int y, int w, int h, const char *text, bool sel, bool dim)
++{
++	fbtk_widget_t *t = fbtk_create_text(win, x, y, w, h, sel ? C_SEL : C_BG,
++			dim ? C_DIM : C_FG, false);
++
++	fbtk_set_text(t, text);
++}
++
++static void note(fbtk_widget_t *win, int y, int w, const char *text)
++{
++	cell(win, 4, y, w - 8, 14, text, false, true);
++}
++
++/* ---- related characters ---- */
++
++static void pop_draw(void)
++{
++	int w = pop.n * 26 + 8, i;
++	char u[6];
++
++	if (w < 230)
++		w = 230;
++	close_win(&pop.win);
++	pop.win = box(w, 50);
++	for (i = 0; i < pop.n; i++) {
++		u[utf8_from_ucs4(pop.item[i], u)] = '\0';
++		cell(pop.win, (w - pop.n * 26) / 2 + i * 26, 4, 24, 26, u, i == pop.sel,
++				i == 0 && pop.sel != 0);
++	}
++	note(pop.win, 33, w, "Left/Right: choose  Enter: OK  Esc: undo");
++	fbtk_request_redraw(pop.win);
++}
++
++static void pop_set(int i)
++{
++	pop.t.back(pop.t.ctx);
++	pop.t.put(pop.t.ctx, pop.item[i]);
++	pop.sel = i;
++	pop_draw();
++}
++
++static void pop_open(uint32_t typed, const struct e72ime_target *t)
++{
++	int a = alt_find(typed);
++	const char *s;
++
++	if (a < 0)
++		return;
++	pop.item[0] = typed;
++	pop.n = 1;
++	s = typed != to_lower(typed) ? alts[a].upper : alts[a].lower;
++	while (*s != '\0' && pop.n < POP_MAX) {
++		size_t len = utf8_char_byte_length(s);
++		pop.item[pop.n++] = utf8_to_ucs4(s, len);
++		s += len;
++	}
++	pop.t = *t;
++	pop_set(1);
++}
++
++static void hold_cb(void *p)
++{
++	(void)p;
++	if (press.down && !press.done && press.cp != 0 && alt_find(press.cp) >= 0) {
++		press.done = true;
++		pop_open(press.cp, &press.t);
++	}
++}
++
++/* ---- the symbol table ---- */
++
++static void sym_draw(void)
++{
++	int rows = (NSYM + SYM_COLS - 1) / SYM_COLS, i;
++	int w = SYM_COLS * 30 + 8, h = rows * 24 + 26;
++
++	close_win(&sym.win);
++	sym.win = box(w, h);
++	for (i = 0; i < NSYM; i++)
++		cell(sym.win, 4 + (i % SYM_COLS) * 30, 4 + (i / SYM_COLS) * 24, 28, 22,
++				syms[i], i == sym.sel, false);
++	note(sym.win, h - 18, w, "Arrows: choose  Enter: type  Sym/Esc: close");
++	fbtk_request_redraw(sym.win);
++}
++
++static void sym_key(int code)
++{
++	int s = sym.sel;
++
++	switch (code) {
++	case NSFB_KEY_LEFT:
++		s = s ? s - 1 : NSYM - 1;
++		break;
++	case NSFB_KEY_RIGHT:
++		s = s + 1 < NSYM ? s + 1 : 0;
++		break;
++	case NSFB_KEY_UP:
++		s = s >= SYM_COLS ? s - SYM_COLS : s;
++		break;
++	case NSFB_KEY_DOWN:
++		s = s + SYM_COLS < NSYM ? s + SYM_COLS : s;
++		break;
++	case NSFB_KEY_HOME:
++		s -= s % SYM_COLS;
++		break;
++	case NSFB_KEY_END:
++		s = s - s % SYM_COLS + SYM_COLS - 1 < NSYM ? s - s % SYM_COLS + SYM_COLS - 1 : NSYM - 1;
++		break;
++	case NSFB_KEY_RETURN: {
++		const char *u = syms[sym.sel];
++		close_win(&sym.win);
++		sym.t.put(sym.t.ctx, utf8_to_ucs4(u, strlen(u)));
++		return;
++	}
++	case NSFB_KEY_ESCAPE:
++	case NSFB_KEY_MENU:
++	case NSFB_KEY_COMPOSE:
++	case NSFB_KEY_BACKSPACE:
++		close_win(&sym.win);
++		return;
++	default:
++		return;
++	}
++	sym.sel = s;
++	sym_draw();
++}
++
++/* ---- keys ---- */
++
++void e72ime_init(fbtk_widget_t *widget)
++{
++	root = fbtk_get_root_widget(widget);
++}
++
++bool e72ime_active(void)
++{
++	return pop.win != NULL || sym.win != NULL;
++}
++
++bool e72ime_key(nsfb_event_t *event, fbtk_modifier_type mods, const struct e72ime_target *t)
++{
++	int code = event->value.keycode;
++	int32_t c;
++
++	if (root == NULL)
++		return false;
++	if (event->type == NSFB_EVENT_KEY_UP) {
++		if (code == press.code) {
++			press.down = false;
++			framebuffer_schedule(-1, hold_cb, NULL);
++		}
++		return false;
++	}
++	if (event->type != NSFB_EVENT_KEY_DOWN)
++		return false;
++
++	switch (code) {
++	case NSFB_KEY_LSHIFT:
++	case NSFB_KEY_RSHIFT:
++	case NSFB_KEY_LCTRL:
++	case NSFB_KEY_RCTRL:
++	case NSFB_KEY_LALT:
++		return false;	/* the widgets track the modifiers; a pop-up stays open */
++	default:
++		break;
++	}
++	if (sym.win != NULL) {
++		sym_key(code);
++		return true;
++	}
++	if (pop.win != NULL) {
++		if (code == press.code && press.down)
++			return true;	/* the held key repeating */
++		switch (code) {
++		case NSFB_KEY_LEFT:
++			pop_set((pop.sel + pop.n - 1) % pop.n);
++			return true;
++		case NSFB_KEY_RIGHT:
++			pop_set((pop.sel + 1) % pop.n);
++			return true;
++		case NSFB_KEY_RETURN:
++			close_win(&pop.win);
++			return true;
++		case NSFB_KEY_ESCAPE:
++			pop_set(0);
++			close_win(&pop.win);
++			return true;
++		default:
++			close_win(&pop.win);	/* keep the choice, then this key as usual */
++			break;
++		}
++	}
++	/* a held key with related characters does not repeat */
++	if (code == press.code && press.down && press.cp != 0 && alt_find(press.cp) >= 0)
++		return true;
++
++	if (code == NSFB_KEY_MENU || code == NSFB_KEY_COMPOSE) {
++		sym.t = *t;
++		sym_draw();
++		return true;
++	}
++	if (mods & (FBTK_MOD_LCTRL | FBTK_MOD_RCTRL))
++		return false;
++
++	press.code = code;
++	press.down = true;
++	press.done = false;
++	press.cp = 0;
++	press.t = *t;
++	framebuffer_schedule(-1, hold_cb, NULL);
++
++	c = fbtk_keycode_to_ucs4(code, mods);
++	if (code == NSFB_KEY_SPACE && (mods & (FBTK_MOD_LSHIFT | FBTK_MOD_RSHIFT)))
++		return true;	/* the layout switch, done by fbtk_keycode_to_ucs4 */
++	if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0))
++		return false;	/* not a character: the widget's own key */
++	if (!t->put(t->ctx, (uint32_t)c))
++		return true;
++	press.cp = (uint32_t)c;
++	if (alt_find(press.cp) >= 0)
++		framebuffer_schedule(HOLD_MS, hold_cb, NULL);
++	return true;
++}

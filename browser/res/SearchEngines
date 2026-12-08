@@ -1,0 +1,4 @@
+DuckDuckGo|duckduckgo.com|https://html.duckduckgo.com/html/?q=%s|https://duckduckgo.com/favicon.ico|
+Google|www.google.com|https://www.google.com/search?q=%s|https://www.google.com/favicon.ico|
+Wikipedia (uk)|uk.wikipedia.org|https://uk.m.wikipedia.org/w/index.php?search=%s|https://uk.wikipedia.org/favicon.ico|
+Wikipedia (en)|en.wikipedia.org|https://en.m.wikipedia.org/w/index.php?search=%s|https://en.wikipedia.org/favicon.ico|

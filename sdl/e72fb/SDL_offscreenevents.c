@@ -164,7 +164,12 @@ static void keypad_event(const struct input_event *ev)
         if (mod_sc(m) != SDL_SCANCODE_UNKNOWN && ev->value != 2) key(ev->value, mod_sc(m));
         if (ev->value == 0) {
             held &= ~m;
-            if (mod_alone_key == kc) sticky ^= m;   /* tapped alone: one-shot */
+            if (mod_alone_key == kc && kc == KEY_RIGHTALT) {
+                /* Sym tapped alone: the Menu key (NetSurf: the symbol table), as e72shell's Sym;
+                 * held it stays Fn. The Fn key itself still latches */
+                key(1, SDL_SCANCODE_MENU);
+                key(0, SDL_SCANCODE_MENU);
+            } else if (mod_alone_key == kc) sticky ^= m;   /* tapped alone: one-shot */
         }
         return;
     }
@@ -208,6 +213,8 @@ static void keypad_event(const struct input_event *ev)
     w = 0;
     if (ch && shift && !(held & M_SHIFT)) w |= M_SHIFT;
     if (ch && !shift && (sticky & M_SHIFT) && !(held & M_SHIFT) && !(ch >= 'A' && ch <= 'Z')) w |= 0;
+    /* a one-shot Shift before Space stays Shift+Space: the layout switch (e72shell, NetSurf) */
+    if (ch == ' ' && (sticky & M_SHIFT) && !(held & M_SHIFT)) w |= M_SHIFT;
     if (!ch && (sticky & M_SHIFT) && !(held & M_SHIFT)) w |= M_SHIFT;   /* Shift+arrow etc. */
     if ((sticky & M_CTRL) && !(held & M_CTRL)) w |= M_CTRL;
     if ((sticky & M_ALT) && !(held & M_ALT)) w |= M_ALT;

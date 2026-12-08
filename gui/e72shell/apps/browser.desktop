@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+Comment=NetSurf web browser
+Exec=e72-browser
+Icon=eye
+Categories=Network;
+X-E72-Trackpad=pointer
+X-E72-CPU=high

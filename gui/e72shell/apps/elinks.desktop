@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Text browser
+Comment=elinks in the terminal
+Exec=elinks
+Icon=file
+Categories=Network;
+Terminal=true
+X-E72-Trackpad=arrows

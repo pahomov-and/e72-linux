@@ -1,0 +1,328 @@
+e72-linux: the E72 keyboard in NetSurf's framebuffer frontend
+
+- Ukrainian layout as printed on the keys (as e72shell), Shift+Space switches it, the
+  status bar says which; the menu key (Alt) + letter = the letter's first related character
+- text fields (URL bar): UTF-8 input, Backspace and Left/Right by character
+- call key (Tab): next form field, or a new address / search in the URL bar
+- Backspace outside a text field: back; Shift+Backspace: forward
+
+--- a/frontends/framebuffer/fbtk.h
++++ b/frontends/framebuffer/fbtk.h
+@@ -77,7 +77,8 @@
+ 	FBTK_MOD_LSHIFT = (1 << 0),
+ 	FBTK_MOD_RSHIFT = (1 << 1),
+ 	FBTK_MOD_LCTRL  = (1 << 2),
+-	FBTK_MOD_RCTRL  = (1 << 3)
++	FBTK_MOD_RCTRL  = (1 << 3),
++	FBTK_MOD_LALT   = (1 << 4)	/* e72-linux: the E72 menu key */
+ } fbtk_modifier_type;
+ 
+ typedef int (*fbtk_callback)(fbtk_widget_t *widget, fbtk_callback_info *cbi);
+@@ -208,6 +209,12 @@
+  */
+ int fbtk_keycode_to_ucs4(int code, fbtk_modifier_type mods);
+ 
++/** e72-linux: Ukrainian layout on (Shift+Space switches it) */
++extern bool fbtk_layout_uk;
++
++/** e72-linux: called after Shift+Space switched the layout, NULL if unused */
++extern void (*fbtk_layout_changed)(bool uk);
++
+ 
+ /******************* Widget Information **********************/
+ 
+--- a/frontends/framebuffer/fbtk/event.c
++++ b/frontends/framebuffer/fbtk/event.c
+@@ -296,12 +296,98 @@
+ };
+ 
+ 
++/*
++ * e72-linux: the E72 keyboard. Its keys carry the Ukrainian letters printed on them
++ * (the layout of e72shell, gui/e72shell/src/input.c); Shift+Space switches between the
++ * Latin and the Ukrainian layout. The menu key (Alt) with a letter gives the letter's first
++ * related character (i -> yi, g -> ghe with upturn, a -> a acute, ...), as holding the key
++ * does in e72shell. The key without a Latin letter (F7 here) is be.
++ */
++bool fbtk_layout_uk;
++void (*fbtk_layout_changed)(bool uk);
++
++static const struct {
++	int code;
++	uint32_t uk, uk_up;		/* Ukrainian */
++	uint32_t uk_alt, uk_alt_up;	/* Ukrainian with Alt */
++	uint32_t en_alt, en_alt_up;	/* Latin with Alt */
++} e72_keys[] = {
++	{NSFB_KEY_q, 0x439, 0x419, 0x458, 0x408, 0, 0},
++	{NSFB_KEY_w, 0x446, 0x426, 0, 0, 0, 0},
++	{NSFB_KEY_e, 0x443, 0x423, 0x45e, 0x40e, 0xe9, 0xc9},
++	{NSFB_KEY_r, 0x43a, 0x41a, 0x45c, 0x40c, 0x159, 0x158},
++	{NSFB_KEY_t, 0x435, 0x415, 0x451, 0x401, 0x165, 0x164},
++	{NSFB_KEY_y, 0x43d, 0x41d, 0x45a, 0x40a, 0xfd, 0xdd},
++	{NSFB_KEY_u, 0x433, 0x413, 0x491, 0x490, 0xfa, 0xda},
++	{NSFB_KEY_i, 0x448, 0x428, 0, 0, 0xed, 0xcd},
++	{NSFB_KEY_o, 0x449, 0x429, 0, 0, 0xf3, 0xd3},
++	{NSFB_KEY_p, 0x437, 0x417, 0x44a, 0x42a, 0, 0},
++	{NSFB_KEY_a, 0x444, 0x424, 0, 0, 0xe1, 0xc1},
++	{NSFB_KEY_s, 0x456, 0x406, 0x457, 0x407, 0x15b, 0x15a},
++	{NSFB_KEY_d, 0x432, 0x412, 0, 0, 0x10f, 0x10e},
++	{NSFB_KEY_f, 0x430, 0x410, 0, 0, 0, 0},
++	{NSFB_KEY_g, 0x43f, 0x41f, 0, 0, 0x11f, 0x11e},
++	{NSFB_KEY_h, 0x440, 0x420, 0, 0, 0, 0},
++	{NSFB_KEY_j, 0x43e, 0x41e, 0, 0, 0, 0},
++	{NSFB_KEY_k, 0x43b, 0x41b, 0x459, 0x409, 0, 0},
++	{NSFB_KEY_l, 0x434, 0x414, 0x452, 0x402, 0x142, 0x141},
++	{NSFB_KEY_z, 0x44f, 0x42f, 0, 0, 0x17a, 0x179},
++	{NSFB_KEY_x, 0x447, 0x427, 0x45b, 0x40b, 0, 0},
++	{NSFB_KEY_c, 0x441, 0x421, 0, 0, 0xe7, 0xc7},
++	{NSFB_KEY_v, 0x43c, 0x41c, 0, 0, 0, 0},
++	{NSFB_KEY_b, 0x438, 0x418, 0x44b, 0x42b, 0, 0},
++	{NSFB_KEY_n, 0x442, 0x422, 0, 0, 0xf1, 0xd1},
++	{NSFB_KEY_m, 0x44c, 0x42c, 0x44a, 0x42a, 0, 0},
++	{NSFB_KEY_COMMA, 0x436, 0x416, 0xab, 0xab, 0xab, 0xab},
++	{NSFB_KEY_PERIOD, 0x454, 0x404, 0x44d, 0x42d, 0x2026, 0x2026},
++	{NSFB_KEY_SEMICOLON, 0x44e, 0x42e, 0, 0, 0, 0},
++	{NSFB_KEY_QUOTE, 0x445, 0x425, 0x2019, 0x2019, 0x2019, 0x2019},
++	{NSFB_KEY_F7, 0x431, 0x411, 0, 0, 0, 0},
++};
++
++static int e72_key(int code, fbtk_modifier_type mods)
++{
++	bool shift = mods & (FBTK_MOD_LSHIFT | FBTK_MOD_RSHIFT);
++	bool alt = mods & FBTK_MOD_LALT;
++	unsigned i;
++
++	for (i = 0; i < NOF_ELEMENTS(e72_keys); i++) {
++		if (e72_keys[i].code != code)
++			continue;
++		if (fbtk_layout_uk && alt)
++			return shift ? e72_keys[i].uk_alt_up : e72_keys[i].uk_alt;
++		if (fbtk_layout_uk)
++			return shift ? e72_keys[i].uk_up : e72_keys[i].uk;
++		if (alt)
++			return shift ? e72_keys[i].en_alt_up : e72_keys[i].en_alt;
++		return 0;
++	}
++	return 0;
++}
++
+ /* exported function documented in fbtk.h */
+ int
+ fbtk_keycode_to_ucs4(int code, fbtk_modifier_type mods)
+ {
+ 	int ucs4 = -1;
+ 
++	if (!(mods & (FBTK_MOD_LCTRL | FBTK_MOD_RCTRL))) {
++		if (code == NSFB_KEY_SPACE &&
++		    (mods & (FBTK_MOD_LSHIFT | FBTK_MOD_RSHIFT))) {
++			fbtk_layout_uk = !fbtk_layout_uk;
++			if (fbtk_layout_changed != NULL)
++				fbtk_layout_changed(fbtk_layout_uk);
++			return -1;
++		}
++		ucs4 = e72_key(code, mods);
++		if (ucs4 > 0)
++			return ucs4;
++		if (mods & FBTK_MOD_LALT)
++			return -1;	/* Alt with a key that has no related character */
++		ucs4 = -1;
++	}
++	mods &= ~FBTK_MOD_LALT;
++
+ 	if (mods & FBTK_MOD_LSHIFT || mods & FBTK_MOD_RSHIFT) {
+ 		if ((code >= 0) && (code < (int) NOF_ELEMENTS(sh_keymap)))
+ 			ucs4 = sh_keymap[code];
+--- a/frontends/framebuffer/fbtk/text.c
++++ b/frontends/framebuffer/fbtk/text.c
+@@ -28,6 +28,7 @@
+ #include <libnsfb_event.h>
+ 
+ #include "utils/log.h"
++#include "utils/utf8.h"
+ #include "netsurf/browser_window.h"
+ #include "netsurf/plotters.h"
+ 
+@@ -339,6 +340,10 @@
+ 			modifier &= ~FBTK_MOD_LCTRL;
+ 			break;
+ 
++		case NSFB_KEY_LALT:
++			modifier &= ~FBTK_MOD_LALT;
++			break;
++
+ 		default:
+ 			break;
+ 		}
+@@ -346,14 +351,18 @@
+ 	}
+ 
+ 	switch (value) {
+-	case NSFB_KEY_BACKSPACE:
++	case NSFB_KEY_BACKSPACE: {
++		/* e72-linux: a whole UTF-8 character */
++		size_t prev;
++
+ 		if (widget->u.text.idx <= 0)
+ 			break;
+-		memmove(widget->u.text.text + widget->u.text.idx - 1,
++		prev = utf8_prev(widget->u.text.text, widget->u.text.idx);
++		memmove(widget->u.text.text + prev,
+ 				widget->u.text.text + widget->u.text.idx,
+ 				widget->u.text.len - widget->u.text.idx);
+-		widget->u.text.idx--;
+-		widget->u.text.len--;
++		widget->u.text.len -= widget->u.text.idx - prev;
++		widget->u.text.idx = prev;
+ 		widget->u.text.text[widget->u.text.len] = 0;
+ 
+ 		fb_font_width(&font_style, widget->u.text.text,
+@@ -361,6 +370,7 @@
+ 
+ 		caret_moved = true;
+ 		break;
++	}
+ 
+ 	case NSFB_KEY_RETURN:
+ 		widget->u.text.enter(widget->u.text.pw, widget->u.text.text);
+@@ -369,7 +379,8 @@
+ 	case NSFB_KEY_RIGHT:
+ 		if (widget->u.text.idx < widget->u.text.len) {
+ 			if (modifier == FBTK_MOD_CLEAR)
+-				widget->u.text.idx++;
++				widget->u.text.idx = utf8_next(widget->u.text.text,
++						widget->u.text.len, widget->u.text.idx);
+ 			else
+ 				widget->u.text.idx = widget->u.text.len;
+ 
+@@ -380,7 +391,8 @@
+ 	case NSFB_KEY_LEFT:
+ 		if (widget->u.text.idx > 0) {
+ 			if (modifier == FBTK_MOD_CLEAR)
+-				widget->u.text.idx--;
++				widget->u.text.idx = utf8_prev(widget->u.text.text,
++						widget->u.text.idx);
+ 			else
+ 				widget->u.text.idx = 0;
+ 
+@@ -428,6 +440,10 @@
+ 		modifier |= FBTK_MOD_LCTRL;
+ 		break;
+ 
++	case NSFB_KEY_LALT:
++		modifier |= FBTK_MOD_LALT;
++		break;
++
+ 	default:
+ 		if (modifier & FBTK_MOD_LCTRL || modifier & FBTK_MOD_RCTRL) {
+ 			/* CTRL pressed, don't enter any text */
+@@ -442,21 +458,32 @@
+ 			break;
+ 		}
+ 
++		{
++		/* e72-linux: the character as UTF-8 (was one byte: Latin-1
++		 * at best, 0xff for keys without a character) */
++		char u[6];
++		size_t n;
++		int ucs4 = fbtk_keycode_to_ucs4(value, modifier);
++
++		if (ucs4 < 0x20 || ucs4 == 0x7f)
++			break;
++		n = utf8_from_ucs4(ucs4, u);
++
+ 		/* allow for new character and null */
+-		temp = realloc(widget->u.text.text, widget->u.text.len + 2);
++		temp = realloc(widget->u.text.text, widget->u.text.len + n + 1);
+ 		if (temp == NULL) {
+ 			break;
+ 		}
+ 
+ 		widget->u.text.text = temp;
+-		memmove(widget->u.text.text + widget->u.text.idx + 1,
++		memmove(widget->u.text.text + widget->u.text.idx + n,
+ 				widget->u.text.text + widget->u.text.idx,
+ 				widget->u.text.len - widget->u.text.idx);
+-		widget->u.text.text[widget->u.text.idx] =
+-				fbtk_keycode_to_ucs4(value, modifier);
+-		widget->u.text.idx++;
+-		widget->u.text.len++;
++		memcpy(widget->u.text.text + widget->u.text.idx, u, n);
++		widget->u.text.idx += n;
++		widget->u.text.len += n;
+ 		widget->u.text.text[widget->u.text.len] = '\0';
++		}
+ 
+ 		fb_font_width(&font_style, widget->u.text.text,
+ 				widget->u.text.len, &widget->u.text.width);
+--- a/frontends/framebuffer/gui.c
++++ b/frontends/framebuffer/gui.c
+@@ -974,6 +974,34 @@
+ 			modifier |= FBTK_MOD_LCTRL;
+ 			break;
+ 
++		case NSFB_KEY_LALT:
++			modifier |= FBTK_MOD_LALT;
++			break;
++
++		case NSFB_KEY_TAB:
++			/* e72-linux: the call key. Next form field, or (no
++			 * field) a new address / search in the URL bar */
++			if (browser_window_key_press(gw->bw, NS_KEY_TAB) == false) {
++				fbtk_set_text(gw->url, "");
++				fbtk_set_focus(gw->url);
++				fbtk_set_text(gw->status, fbtk_layout_uk ?
++					"Address or search [UK]" : "Address or search [EN]");
++			}
++			break;
++
++		case NSFB_KEY_BACKSPACE:
++			/* e72-linux: outside a text field Backspace goes
++			 * back, Shift+Backspace forward */
++			if (modifier & (FBTK_MOD_LSHIFT | FBTK_MOD_RSHIFT)) {
++				if (browser_window_forward_available(gw->bw))
++					browser_window_history_forward(gw->bw, false);
++			} else if (browser_window_key_press(gw->bw,
++					NS_KEY_DELETE_LEFT) == false &&
++				   browser_window_back_available(gw->bw)) {
++				browser_window_history_back(gw->bw, false);
++			}
++			break;
++
+ 		case NSFB_KEY_y:
+ 		case NSFB_KEY_z:
+ 			if (cbi->event->value.keycode == NSFB_KEY_z &&
+@@ -1029,6 +1057,10 @@
+ 			modifier &= ~FBTK_MOD_LCTRL;
+ 			break;
+ 
++		case NSFB_KEY_LALT:
++			modifier &= ~FBTK_MOD_LALT;
++			break;
++
+ 		default:
+ 			break;
+ 		}
+@@ -1951,6 +1983,15 @@
+ 			fbtk_get_height(gw->browser), 100);
+ }
+ 
++/* e72-linux: Shift+Space switched the keyboard layout (fbtk/event.c) */
++static void
++fb_layout_changed(bool uk)
++{
++	if (window_list != NULL)
++		fbtk_set_text(window_list->status, uk ?
++			"Keyboard: Ukrainian (Shift+Space)" : "Keyboard: Latin (Shift+Space)");
++}
++
+ static void
+ gui_window_set_status(struct gui_window *g, const char *text)
+ {
+@@ -2214,6 +2255,7 @@
+ 	}
+ 	options = filepath_find(respaths, "Choices");
+ 	nsoption_read(options, nsoptions);
++	fbtk_layout_changed = fb_layout_changed;
+ 	free(options);
+ 	nsoption_commandline(&argc, argv, nsoptions);
+ 

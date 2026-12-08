@@ -8,6 +8,7 @@
 #   ./build.sh rootfs-sd  rootfs for the SD card -> out/rootfs/e72-rootfs.tar.gz (writing: rootfs/mksd.sh)
 #   ./build.sh gui        the e72shell desktop -> out/gui/e72shell + apps/
 #   ./build.sh gui-bench  LVGL benchmark (gui/lvgl-bench) -> out/gui/
+#   ./build.sh browser    NetSurf (browser/: its own Alpine container) -> out/gui/browser/
 #   ./build.sh shell      bash inside the container (for debugging)
 #   ./build.sh status     what is downloaded / built
 #   ./build.sh clean      remove the kernel build tree (dl/ and out/ stay)
@@ -46,6 +47,11 @@ fi
 if [ ! -d "$E72_RAPUYAMA/.git" ]; then
 	echo ">> no $E72_RAPUYAMA: cloning pahomov-and/rapuyama-linux (branch e72)"
 	git clone -b e72 https://github.com/pahomov-and/rapuyama-linux.git "$E72_RAPUYAMA"
+fi
+
+# the browser builds in an Alpine container of its own (clang cross build), started from here
+if [ "${1:-}" = browser ]; then
+	exec "$HERE/browser/make.sh"
 fi
 
 DC=(docker compose -f "$HERE/docker/compose.yaml")

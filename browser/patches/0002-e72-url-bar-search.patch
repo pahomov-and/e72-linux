@@ -1,0 +1,48 @@
+e72-linux: web search from the URL bar of the framebuffer frontend
+
+Text that is not a URL goes to search_web_omni() (search_url_bar option), with the providers of
+the SearchEngines resource (search_provider selects one), as in the GTK frontend. A single word
+without a dot or a colon, or words with spaces, are always a search.
+
+--- a/frontends/framebuffer/gui.c
++++ b/frontends/framebuffer/gui.c
+@@ -37,6 +37,7 @@
+ #include "netsurf/browser_window.h"
+ #include "netsurf/keypress.h"
+ #include "desktop/browser_history.h"
++#include "desktop/searchweb.h"
+ #include "netsurf/plotters.h"
+ #include "netsurf/window.h"
+ #include "netsurf/misc.h"
+@@ -1199,7 +1200,14 @@
+ 	nsurl *url;
+ 	nserror error;
+ 
+-	error = nsurl_create(text, &url);
++	/* e72-linux: not a URL = a web search (search_url_bar). A word
++	 * without a dot or a colon, or words with spaces, are a search, not
++	 * a host name (search_web_omni would make "word" https://word/) */
++	error = search_web_omni(text,
++			(strchr(text, ' ') != NULL ||
++			 (strchr(text, '.') == NULL && strchr(text, ':') == NULL &&
++			  strcmp(text, "localhost") != 0)) ?
++			SEARCH_WEB_OMNI_SEARCHONLY : SEARCH_WEB_OMNI_NONE, &url);
+ 	if (error != NSERROR_OK) {
+ 		fb_warn_user("Errorcode:", messages_get_errorcode(error));
+ 	} else {
+@@ -2273,6 +2281,15 @@
+ 		die("NetSurf failed to initialise");
+ 	}
+ 
++	/* e72-linux: web search providers (resource SearchEngines), as the
++	 * GTK frontend; the URL bar searches with search_provider */
++	{
++		char *engines = filepath_find(respaths, "SearchEngines");
++		search_web_init(engines);
++		free(engines);
++		search_web_select_provider(nsoption_int(search_provider));
++	}
++
+ 	/* Override, since we have no support for non-core SELECT menu */
+ 	nsoption_set_bool(core_select_menu, true);
+ 

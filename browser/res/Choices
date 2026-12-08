@@ -1,0 +1,16 @@
+fb_face_sans_serif:/usr/share/fonts/dejavu/DejaVuSans.ttf
+fb_face_sans_serif_bold:/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf
+fb_face_sans_serif_italic:/usr/share/fonts/dejavu/DejaVuSans-Oblique.ttf
+fb_face_sans_serif_italic_bold:/usr/share/fonts/dejavu/DejaVuSans-BoldOblique.ttf
+fb_face_serif:/usr/share/fonts/dejavu/DejaVuSerif.ttf
+fb_face_serif_bold:/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf
+fb_face_monospace:/usr/share/fonts/dejavu/DejaVuSansMono.ttf
+fb_face_monospace_bold:/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf
+fb_face_cursive:/usr/share/fonts/dejavu/DejaVuSans-Oblique.ttf
+fb_face_fantasy:/usr/share/fonts/dejavu/DejaVuSans.ttf
+font_size:100
+font_min_size:80
+accept_language:uk,en
+homepage_url:https://html.duckduckgo.com/html/
+search_url_bar:1
+search_provider:0

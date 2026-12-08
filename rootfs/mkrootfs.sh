@@ -77,6 +77,8 @@ if [ -n "$G" ] && [ -x "$G/e72shell" ]; then
 		install -d "$S/usr/share/games/scummvm/$g" && install -m 644 "$d"* "$S/usr/share/games/scummvm/$g/"
 		[ -f "$G/games/$g.desktop" ] && install -m 644 "$G/games/$g.desktop" "$S/usr/share/e72/apps/"
 	done
+	# the browser (./build.sh browser): NetSurf with its resources, started by e72-browser
+	[ -x "$G/browser/root/usr/bin/netsurf-fb" ] && cp -a "$G/browser/root/." "$S/"
 	# C utilities (utils/); e72-lights replaces the upstream shell loop at /bin
 	for b in "$G"/bin/*; do
 		[ -f "$b" ] || continue

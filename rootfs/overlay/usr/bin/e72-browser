@@ -1,0 +1,6 @@
+#!/bin/sh
+# e72-browser [url]: NetSurf (browser/, ./build.sh browser) on the E72 screen through e72-sdl.
+# Without a url: the home page (homepage_url). Settings: /usr/share/netsurf/Choices, own ones in
+# ~/.netsurf/Choices (read first); cookies in ~/.netsurf/Cookies.
+mkdir -p "$HOME/.netsurf"
+exec e72-sdl netsurf-fb -f sdl -w 320 -h 240 ${1:+"$1"}

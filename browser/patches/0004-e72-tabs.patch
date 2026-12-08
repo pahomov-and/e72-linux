@@ -1,0 +1,329 @@
+e72-linux: tabs in the framebuffer frontend
+
+Every browser window is a tab: one is shown, the others are unmapped. The left softkey (Esc) on a
+page opens the tab list (new tab, switch, close with Backspace); Ctrl+T opens a new tab with the URL
+bar ready, Ctrl+W closes the current one. Links opening a new window become tabs too. At most 6
+(memory). The status bar says "Tab i of n" on a switch. After Enter in the URL bar the keys
+go back to the page.
+
+--- a/frontends/framebuffer/gui.c
++++ b/frontends/framebuffer/gui.c
+@@ -847,6 +847,201 @@
+ }
+ 
+ 
++/*
++ * e72-linux: tabs. Every browser window is a tab; one is shown (fb_cur), the others are unmapped.
++ * The left softkey (Esc) on a page opens the tab list (new tab, switch, close); Ctrl+T opens a new
++ * tab, Ctrl+W closes this one. At most FB_TABS_MAX (memory: 128 MB for everything).
++ */
++#define FB_TABS_MAX 6
++#define TABS_BG		0xff302a26	/* 0xAABBGGRR, as fbtk/e72ime.c */
++#define TABS_FG		0xffffffff
++#define TABS_DIM	0xffa09890
++#define TABS_SEL	0xffd08a3a
++
++static struct gui_window *fb_cur;
++static fbtk_widget_t *tabs_win;
++static int tabs_sel;
++
++static int fb_tab_count(void)
++{
++	struct gui_window *w;
++	int n = 0;
++
++	for (w = window_list; w != NULL; w = w->next)
++		n++;
++	return n;
++}
++
++/* tabs in the order they were opened (window_list has the newest first) */
++static struct gui_window *fb_tab_nth(int i)
++{
++	struct gui_window *w;
++	int n = fb_tab_count() - 1 - i;
++
++	for (w = window_list; w != NULL && n > 0; w = w->next)
++		n--;
++	return n == 0 ? w : NULL;
++}
++
++static int fb_tab_index(struct gui_window *gw)
++{
++	struct gui_window *w;
++	int n = 0;
++
++	for (w = gw->next; w != NULL; w = w->next)
++		n++;
++	return n;
++}
++
++static void fb_tab_show(struct gui_window *gw)
++{
++	struct gui_window *w;
++	char s[48];
++
++	for (w = window_list; w != NULL; w = w->next)
++		if (w != gw)
++			fbtk_set_mapping(w->window, false);
++	fbtk_set_mapping(gw->window, true);
++	fbtk_set_zorder(gw->window, INT_MIN);
++	fbtk_set_focus(gw->browser);
++	fb_cur = gw;
++	if (fb_tab_count() > 1) {
++		snprintf(s, sizeof(s), "Tab %d of %d", fb_tab_index(gw) + 1, fb_tab_count());
++		fbtk_set_text(gw->status, s);
++	}
++	fbtk_request_redraw(gw->window);
++}
++
++static void fb_tab_new(struct gui_window *from)
++{
++	struct browser_window *bw;
++
++	if (fb_tab_count() >= FB_TABS_MAX) {
++		fbtk_set_text(from->status, "6 tabs open: close one first");
++		return;
++	}
++	if (browser_window_create(BW_CREATE_HISTORY, NULL, NULL, NULL, &bw) != NSERROR_OK ||
++	    fb_cur == NULL || fb_cur->bw != bw)
++		return;
++	fbtk_set_text(fb_cur->url, "");
++	fbtk_set_focus(fb_cur->url);
++	fbtk_set_text(fb_cur->status, "New tab: address or search");
++}
++
++/* closing from inside the window's own input callback: later, from the scheduler */
++static void fb_tab_close_cb(void *p)
++{
++	browser_window_destroy(p);
++}
++
++static void fb_tab_close(struct gui_window *gw)
++{
++	if (fb_tab_count() <= 1) {
++		fbtk_set_text(gw->status, "The last tab (hold the red key to quit)");
++		return;
++	}
++	framebuffer_schedule(0, fb_tab_close_cb, gw->bw);
++}
++
++static void tabs_close(void)
++{
++	if (tabs_win == NULL)
++		return;
++	fbtk_destroy_widget(tabs_win);
++	tabs_win = NULL;
++	if (fb_cur != NULL)
++		fbtk_request_redraw(fb_cur->window);
++}
++
++static void tabs_cell(int x, int y, int w, int h, const char *text, bool sel, bool dim)
++{
++	fbtk_widget_t *t = fbtk_create_text(tabs_win, x, y, w, h,
++			sel ? TABS_SEL : TABS_BG, dim ? TABS_DIM : TABS_FG, false);
++
++	fbtk_set_text(t, text);
++}
++
++static void tabs_draw(void)
++{
++	fbtk_widget_t *root = fbtk;
++	int n = fb_tab_count(), rw = fbtk_get_width(root), rh = fbtk_get_height(root);
++	int w = rw - 16, h = (n + 1) * 22 + 26, i;
++	char line[160];
++
++	tabs_close();
++	tabs_win = fbtk_create_window(root, 8, rh - h - 24, w, h, TABS_BG);
++	fbtk_set_zorder(tabs_win, INT_MIN);
++	fbtk_set_mapping(tabs_win, true);
++	tabs_cell(4, 4, w - 8, 20, n < FB_TABS_MAX ? "+ New tab" : "+ New tab (6 open: close one)",
++			tabs_sel == 0, n >= FB_TABS_MAX);
++	for (i = 0; i < n; i++) {
++		struct gui_window *gw = fb_tab_nth(i);
++		const char *title = browser_window_get_title(gw->bw);
++		nsurl *url = browser_window_access_url(gw->bw);
++
++		if (title == NULL || *title == '\0')
++			title = url != NULL ? nsurl_access(url) : "(empty)";
++		snprintf(line, sizeof(line), "%s %d. %s", gw == fb_cur ? "\xe2\x96\xb6" : "  ",
++				i + 1, title);
++		tabs_cell(4, 4 + (i + 1) * 22, w - 8, 20, line, tabs_sel == i + 1, false);
++	}
++	tabs_cell(4, h - 18, w - 8, 14, "Enter: open  Backspace: close tab  Esc: back", false, true);
++	fbtk_request_redraw(tabs_win);
++}
++
++static void tabs_open(void)
++{
++	tabs_sel = fb_tab_index(fb_cur) + 1;
++	tabs_draw();
++}
++
++/* the redraw after a tab closed from the list */
++static void tabs_redraw_cb(void *p)
++{
++	(void)p;
++	if (tabs_win != NULL && fb_cur != NULL) {
++		if (tabs_sel > fb_tab_count())
++			tabs_sel = fb_tab_count();
++		tabs_draw();
++	}
++}
++
++static void tabs_key(int code)
++{
++	int n = fb_tab_count();
++
++	switch (code) {
++	case NSFB_KEY_UP:
++		tabs_sel = tabs_sel > 0 ? tabs_sel - 1 : n;
++		break;
++	case NSFB_KEY_DOWN:
++		tabs_sel = tabs_sel < n ? tabs_sel + 1 : 0;
++		break;
++	case NSFB_KEY_RETURN:
++		tabs_close();
++		if (tabs_sel == 0)
++			fb_tab_new(fb_cur);
++		else if (fb_tab_nth(tabs_sel - 1) != NULL)
++			fb_tab_show(fb_tab_nth(tabs_sel - 1));
++		return;
++	case NSFB_KEY_BACKSPACE:
++	case NSFB_KEY_DELETE:
++		if (tabs_sel > 0 && fb_tab_nth(tabs_sel - 1) != NULL) {
++			fb_tab_close(fb_tab_nth(tabs_sel - 1));
++			framebuffer_schedule(10, tabs_redraw_cb, NULL);
++		}
++		return;
++	case NSFB_KEY_ESCAPE:
++	case NSFB_KEY_MENU:
++	case NSFB_KEY_COMPOSE:
++		tabs_close();
++		return;
++	default:
++		return;
++	}
++	tabs_draw();
++}
++
+ /* e72-linux: the input method types into the page (a focused form field) */
+ static bool
+ fb_ime_put(void *ctx, uint32_t ucs4)
+@@ -873,6 +1068,13 @@
+ 
+ 	NSLOG(netsurf, INFO, "got value %d", cbi->event->value.keycode);
+ 
++	/* e72-linux: the tab list takes the keys while it is open */
++	if (tabs_win != NULL) {
++		if (cbi->event->type == NSFB_EVENT_KEY_DOWN)
++			tabs_key(cbi->event->value.keycode);
++		return 0;
++	}
++
+ 	/* e72-linux: characters, related characters, symbols: the input method */
+ 	{
+ 		struct e72ime_target t = { fb_ime_put, fb_ime_back, gw };
+@@ -1028,6 +1230,28 @@
+ 			}
+ 			break;
+ 
++		case NSFB_KEY_ESCAPE:
++			/* e72-linux: the left softkey: the tab list (unless the
++			 * page uses Esc, e.g. a focused field) */
++			if (browser_window_key_press(gw->bw, NS_KEY_ESCAPE) == false)
++				tabs_open();
++			break;
++
++		case NSFB_KEY_t:
++		case NSFB_KEY_w:
++			if (modifier & (FBTK_MOD_LCTRL | FBTK_MOD_RCTRL)) {
++				/* e72-linux: Ctrl+T new tab, Ctrl+W close it */
++				if (cbi->event->value.keycode == NSFB_KEY_t)
++					fb_tab_new(gw);
++				else
++					fb_tab_close(gw);
++				break;
++			}
++			ucs4 = fbtk_keycode_to_ucs4(cbi->event->value.keycode, modifier);
++			if (ucs4 != -1)
++				browser_window_key_press(gw->bw, ucs4);
++			break;
++
+ 		case NSFB_KEY_y:
+ 		case NSFB_KEY_z:
+ 			if (cbi->event->value.keycode == NSFB_KEY_z &&
+@@ -1239,6 +1463,15 @@
+ 		browser_window_navigate(bw, url, NULL, BW_NAVIGATE_HISTORY,
+ 				NULL, NULL, NULL);
+ 		nsurl_unref(url);
++
++		/* e72-linux: the keys go back to the page (scrolling, tabs) */
++		{
++			struct gui_window *w;
++
++			for (w = window_list; w != NULL; w = w->next)
++				if (w->bw == bw)
++					fbtk_set_focus(w->browser);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -1896,6 +2129,14 @@
+ 	if (gw == NULL)
+ 		return NULL;
+ 
++	/* e72-linux: a new tab, if there is room (otherwise the core drops it) */
++	if (fb_tab_count() >= FB_TABS_MAX) {
++		free(gw);
++		if (fb_cur != NULL)
++			fbtk_set_text(fb_cur->status, "6 tabs open: close one first");
++		return NULL;
++	}
++
+ 	/* associate the gui window with the underlying browser window
+ 	 */
+ 	gw->bw = bw;
+@@ -1908,17 +2149,31 @@
+ 	/* Add it to the window list */
+ 	gui_window_add_to_window_list(gw);
+ 
++	/* e72-linux: the new tab comes to the front */
++	tabs_close();
++	fb_tab_show(gw);
++
+ 	return gw;
+ }
+ 
+ static void
+ gui_window_destroy(struct gui_window *gw)
+ {
++	bool shown = gw == fb_cur;
++
+ 	gui_window_remove_from_window_list(gw);
+ 
+ 	fbtk_destroy_widget(gw->window);
+ 
+ 	free(gw);
++
++	/* e72-linux: another tab comes to the front */
++	if (shown) {
++		fb_cur = NULL;
++		tabs_close();
++		if (window_list != NULL && !fb_complete)
++			fb_tab_show(window_list);
++	}
+ }
+ 
+ 
+@@ -2020,8 +2275,8 @@
+ static void
+ fb_layout_changed(bool uk)
+ {
+-	if (window_list != NULL)
+-		fbtk_set_text(window_list->status, uk ?
++	if (fb_cur != NULL)
++		fbtk_set_text(fb_cur->status, uk ?
+ 			"Keyboard: Ukrainian (Shift+Space)" : "Keyboard: Latin (Shift+Space)");
+ }
+ 

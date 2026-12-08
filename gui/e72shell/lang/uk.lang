@@ -288,3 +288,7 @@
 "Layout: Ukrainian" = "Розкладка: українська"
 "Layout: Latin" = "Розкладка: латиниця"
 "Arrows: choose   Enter: type   Sym/Esc: close" = "Стрілки: вибрати   Enter: ввести   Sym/Esc: закрити"
+"Browser" = "Браузер"
+"NetSurf web browser" = "Веб-браузер NetSurf"
+"Text browser" = "Текстовий браузер"
+"elinks in the terminal" = "elinks у терміналі"

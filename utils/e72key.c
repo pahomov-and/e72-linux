@@ -6,7 +6,7 @@
  * usage: e72key TOKEN...   text 'hello', or {name}: {enter} {up} {down} {left}
  *        {right} {esc} {bs} {tab}=call key {del}/{end}=end key {menu} {shift}
  *        {fn} {ctrl} {sym} (the Sym key) {rsoft} (right softkey) {f1}..{f8} {space}  {sleep:0.5}  {hold:end:1.2}
- *        side keys: {volup} {voldn} {voice}; {hold:<key>:<s>} holds any of these or a letter / , . ; '
+ *        side keys: {volup} {voldn} {voice}; {navi} = the navi centre; {hold:<key>:<s>} holds any of these or a letter / , . ; '
  * example: e72key '{menu}' t 'ls -la' '{enter}' */
 #include <dirent.h>
 #include <fcntl.h>
@@ -19,13 +19,13 @@
 #include <unistd.h>
 
 static int fd;
-enum { VOLUP = 1000, VOLDN, VOICE };   /* side keys, see side() */
+enum { VOLUP = 1000, VOLDN, VOICE, NAVI };   /* side keys, see side() */
 static const struct { const char * n; int k; } names[] = {
 	{"esc", 1}, {"bs", 14}, {"tab", 15}, {"enter", 28}, {"ctrl", 29}, {"shift", 42}, {"menu", 56},
 	{"space", 57}, {"fn", 97}, {"up", 103}, {"left", 105}, {"right", 106}, {"down", 108},
 	{"end", 107}, {"del", 107}, {"sym", 100}, {"rsoft", 125}, {"f1", 59}, {"f2", 60}, {"f3", 61}, {"f4", 62},
 	{"f5", 63}, {"f6", 64}, {"f7", 65}, {"f8", 66},
-	{"volup", VOLUP}, {"voldn", VOLDN}, {"voice", VOICE},
+	{"volup", VOLUP}, {"voldn", VOLDN}, {"voice", VOICE}, {"navi", NAVI},
 };
 static const char * rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
 static const int rowbase[3] = {16, 30, 44};
@@ -51,8 +51,17 @@ static int side(int k, int * scan) {
 	ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits);
 	return (bits[code[i] / (8 * sizeof(long))] >> (code[i] % (8 * sizeof(long)))) & 1 ? code[i] : old[i];
 }
-static void down(int k) { int s = 0; if(k >= VOLUP) { k = side(k, &s); ev(EV_MSC, MSC_SCAN, s); } ev(EV_KEY, k, 1); ev(EV_SYN, 0, 0); }
-static void up(int k) { int s = 0; if(k >= VOLUP) { k = side(k, &s); ev(EV_MSC, MSC_SCAN, s); } ev(EV_KEY, k, 0); ev(EV_SYN, 0, 0); }
+/* Enter is on the matrix twice: the keyboard key (scan 42, row 5 col 2) and the navi centre
+ * (scan 60, row 7 col 4), which SDL apps take as the mouse button: send the scan like the keypad */
+static int scan_of(int * k) {
+	int s = -1;
+	if(*k >= VOLUP && *k <= VOICE) *k = side(*k, &s);
+	else if(*k == NAVI) { *k = KEY_ENTER; s = 60; }
+	else if(*k == KEY_ENTER) s = 42;
+	return s;
+}
+static void down(int k) { int s = scan_of(&k); if(s >= 0) ev(EV_MSC, MSC_SCAN, s); ev(EV_KEY, k, 1); ev(EV_SYN, 0, 0); }
+static void up(int k) { int s = scan_of(&k); if(s >= 0) ev(EV_MSC, MSC_SCAN, s); ev(EV_KEY, k, 0); ev(EV_SYN, 0, 0); }
 static void tap(int k) { down(k); up(k); usleep(40000); }
 
 static int letter(char c) {

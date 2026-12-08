@@ -94,7 +94,8 @@ keyboard only. Measured: LVGL uses ~10 % CPU and 2.2 MB RAM (see `docs/gui-lvgl-
   centered (320×200 with borders), up to 640×480 — 2:1 with averaging, everything else — nearest-neighbour preserving
   aspect ratio. Input from evdev: E72 keyboard → US scan codes (Fn digits, symbols via Shift, sticky
   Shift/Ctrl/Alt, Fn+arrows = PgUp/PgDn/Home/End), mouse = "E72 optical navi" (uinput from e72shell),
-  Navi center (scan 60) = left button, keyboard Enter (scan 42) = Enter. Sound: dummy.
+  Navi center (scan 60) = left button, keyboard Enter (scan 42) = Enter; a one-shot Shift before Space
+  stays Shift+Space (the layout switch); Sym tapped alone = the Menu key (held: Fn). Sound: dummy.
 - Launch: `e72-sdl <program>` (LD_LIBRARY_PATH + SDL_VIDEODRIVER=offscreen). Alpine's stock SDL2 is left untouched.
 - Build: `./build.sh sdl` — zig cc 0.13 (arm-linux-musleabihf, ARM1176), linked against musl from the rootfs
   (`-lmuslalpine`: zig 0.13's libc stub lacks the time64 symbols), patchelf strips extra NEEDED entries.
@@ -246,6 +247,37 @@ incoming route, decodes messages (GSM 7-bit, UCS-2, concatenated) and stores one
 - Typing in the text: see "Text input" above (layout, holding a key, Sym).
 - A sender given as a name (an operator's or a service's) cannot be answered.
 - Sending replies "Message sent" / "Not sent: …" in a toast without freezing the screen.
+
+## Browser (done, `browser/`)
+
+- **NetSurf 3.11** (framebuffer frontend), the Alpine release rebuilt: **FreeType** fonts (Alpine's package has
+  only the built-in Latin bitmap font), **no JavaScript**, our patches. Output through `e72-sdl` (`-f sdl` →
+  sdl12-compat → e72fb). About 15 MB of memory. HTML4/CSS2, images, HTTPS; no JavaScript, so web apps
+  (YouTube, Gmail, most shops) do not work, while Wikipedia, news, forums and DuckDuckGo do.
+- Launch: the **Browser** shortcut (`e72-browser [url]`); the trackpad is the mouse pointer (Navi centre = click).
+  Hold the red key to close.
+- Keys (`browser/patches/`):
+  - **Call key** — a new address or search in the URL bar (in a form: next field). Text that is not
+    an address (one word without a dot, or several words) is searched with DuckDuckGo (`SearchEngines`).
+  - Text input **as in the shell's fields** (Messages; `fbtk/e72ime.c`): **Shift+Space** — Latin /
+    Ukrainian layout as printed on the keys (the status bar shows it); **holding a key** — a strip of
+    related characters (і→ї ы, г→ґ, е→ё э є, a→á à â…), Left/Right, Enter or the next key keeps it, Esc
+    (left softkey) undoes; **Sym** — the table of 70 symbols. Shortcut: menu key + letter = its first
+    related character.
+  - **Tabs** (up to 6): the **left softkey** on a page — the tab list (+ New tab, the open tabs: Up/Down,
+    Enter opens, Backspace closes, Esc back); **Ctrl+T** — a new tab with the URL bar ready, **Ctrl+W** —
+    close this one; links that open a new window become tabs. After Enter in the URL bar the keys go
+    back to the page.
+  - **Backspace** outside a field — back, **Shift+Backspace** — forward; arrows scroll, Fn+↑/↓ — page;
+    Ctrl+= / Ctrl+- / Ctrl+0 — zoom.
+- Settings: `/usr/share/netsurf/Choices` (DejaVu fonts, font size, home page = DuckDuckGo HTML,
+  `search_url_bar`), your own in `~/.netsurf/Choices` (read first); cookies in `~/.netsurf/Cookies`.
+- Build: `./build.sh browser` — on the host, its own Alpine 3.24 x86_64 container, clang cross build for
+  armhf against an Alpine armhf sysroot (`var/work/netsurf/sysroot`) → `var/out/gui/browser/root/`, which
+  `rootfs/mkrootfs.sh` copies in. Libraries: the Alpine packages in `rootfs/packages.txt`.
+- **Text browser**: `elinks` in the terminal (shortcut *Text browser*).
+- Known: Wikipedia answers NetSurf with "Too many requests" (its rules for unknown browsers);
+  search results from DuckDuckGo lead there fine through elinks.
 
 ## Sound test (done, `src/sound.c`)
 
