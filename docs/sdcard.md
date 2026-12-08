@@ -81,8 +81,11 @@ the card and writes each decision to `E:\linux\autoboot.log`:
 | `E:\linux\autoboot` | after the wait, a "Boot Linux?" query: **Linux** / **Symbian**; Linux after 10 s without an answer |
 | `E:\linux\autoboot-once` | the file is deleted, then Linux boots without a question |
 
-- Either file may contain the seconds after power-on to wait first (default 40): Symbian brings the
-  modem and the radio up before the handoff.
+- Right after the decision the loader reads `Image` and the dtb into RAM, then waits until Symbian
+  has brought the modem up (PN_MTC answers, its state is settled at NORMAL or RF_INACTIVE), polled every
+  250 ms. The number in either file (default 40) is the latest moment, in seconds after power-on: the
+  boot goes on then even without an answer. With `autoboot` the question comes after this wait; choosing
+  **Symbian** gives the loaded image's RAM back. `E:\boot.log` shows the wait (`autoboot:`, `modem:`).
 - `autoboot-once` is for unattended tests: from Linux,
   `echo 40 > /card/linux/autoboot-once; reboot` comes back to Linux. A Linux that fails to come up
   resets the phone into Symbian, and it stays there (the file is already gone), so there is no boot loop.
@@ -112,6 +115,7 @@ the file is missing), so no RAM dump and no PC step is needed:
 | `wl1251-fw.bin`, `wl1251-nvs.bin` | WLAN firmware and calibration (Nokia's, not distributable) | from `wlanhwinit.dll` in the ROM, found by checksum (the E72's dll is another build than the E5's) |
 | `e5-wlan-mac` | the phone's WLAN MAC | asked from the modem |
 | `e72-audio` | the PCM buffers the DSP gave Symbian at its boot (`buffer0=<DSP address> <size>`) | `aamdaifdriver.ldd`'s table, found in RAM by the driver object; read by the sound tools (`audio/dsppcm.c`) |
+| `e72-audio-none-<vtable>` | written instead of `e72-audio` when the search finds nothing, so the 128 MB scan does not run on every start; `dsppcm` then uses its built-in values | the name carries the driver vtable the loader looks for (`802dff50`), so a loader built for another firmware scans again; delete the file to force a new scan |
 | `e72-time` | Symbian's clock | written last, right before the handoff |
 
 `E:\boot.log` shows each step (`wlan:`, `audio:`, `radio:`). The WLAN and audio searches have been checked
