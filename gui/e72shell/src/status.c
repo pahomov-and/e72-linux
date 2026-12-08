@@ -5,7 +5,9 @@
  * 2G/3G is green while mobile data is connected (e72-gprsd), blue while it connects, orange when the
  * modem's SIM link is lost (e72rt, until reboot), a dim "off" in flight mode.
  * Unread messages: /run/e72-phoned.state ("unread <n>", utils/e72-phoned.c), read every second; a rise
- * shows a toast and wakes the screen. */
+ * shows a toast and wakes the screen.
+ * Calls (phone.c): a green handset during a call, an orange one with the count of missed calls not seen
+ * yet (a rise shows a toast). */
 #include "shell.h"
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -17,8 +19,9 @@
 #include <unistd.h>
 
 static lv_obj_t * title, * clock_l, * bat_l, * wifi_box, * wifi_arcs[3], * wifi_dot, * wifi_x;
-static lv_obj_t * cell_box, * cell_bars[4], * cell_l, * sms_l, * layout_l;
-static int sms_seen = -1;
+static lv_obj_t * cell_box, * cell_bars[4], * cell_l, * sms_l, * layout_l, * call_l;
+static int sms_seen = -1, missed_seen = -1;
+static bool call_shown;
 int cell_poll(int * signal, int * gen);
 int cell_data(void);
 #define C_OFF lv_color_hex(0x3a434c)
@@ -115,6 +118,19 @@ static void update_sms(void) {
 	lv_obj_set_hidden(sms_l, n <= 0);
 }
 
+static void update_call(void) {
+	int m = phone_missed();
+	bool talk = phone_in_call();
+	if(m > missed_seen && missed_seen >= 0) shell_toast("Missed call (%d)", m);
+	if(m == missed_seen && talk == call_shown) return;
+	missed_seen = m;
+	call_shown = talk;
+	if(talk) lv_label_set_text(call_l, LV_SYMBOL_CALL);
+	else lv_label_set_text_fmt(call_l, LV_SYMBOL_CALL " %d", m);
+	lv_obj_set_style_text_color(call_l, talk ? C_OK : C_WARN, 0);
+	lv_obj_set_hidden(call_l, !talk && m <= 0);
+}
+
 static void update_clock(lv_timer_t * t) {
 	(void)t;
 	time_t now = time(NULL);
@@ -126,6 +142,7 @@ static void update_clock(lv_timer_t * t) {
 	if(strcmp(buf, lv_label_get_text(clock_l))) lv_label_set_text(clock_l, buf);
 	update_battery();
 	update_sms();
+	update_call();
 }
 
 /* the keyboard layout (input.c): "UK" while Ukrainian is on */
@@ -157,6 +174,10 @@ void status_create(lv_obj_t * parent) {
 	lv_obj_set_style_text_color(layout_l, C_WARN, 0);
 	lv_label_set_text(layout_l, "UK");
 	lv_obj_set_hidden(layout_l, true);
+
+	call_l = lv_label_create(bar);
+	lv_label_set_text(call_l, "");
+	lv_obj_set_hidden(call_l, true);
 
 	sms_l = lv_label_create(bar);
 	lv_obj_set_style_text_color(sms_l, C_ACCENT, 0);

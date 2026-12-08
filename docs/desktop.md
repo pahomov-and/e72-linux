@@ -143,6 +143,9 @@ X-E72-Env=TERM=xterm-256color    ; extra variables
   `/run/e72-phoned.state` (`unread N`, written by `utils/e72-phoned.c`), read every second. When it grows: the
   toast "New message (N unread)" and the screen lights up.
 
+- **Calls** (`src/status.c`): a green handset during a call; an orange one with the count of missed calls not seen
+  yet (the toast "Missed call (N)" when it grows); hidden otherwise.
+
 - **Mobile network** (`src/cell.c`): bars 0–4 + `2G`/`3G`.
   - The icon is visible only while the modem runtime is running (`/run/e72-mobile/state` exists, 3G boot).
   - Orange `x` — no network or the runtime is stopped.
@@ -170,6 +173,7 @@ X-E72-Env=TERM=xterm-256color    ; extra variables
 - The dts (e72-kernel `arch/arm/boot/dts/nokia/e72.dts`, formerly patch `e72/0006`) gives them the codes `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` / `KEY_VOICECOMMAND`. With an old dtb
   they arrive as F1/F3/F8 and are recognized by scan code. Previously the shell took them for one-touch.
 - Hands-free test: `e72key {volup} {voldn} {voice}`.
+- During a call the side keys change the call volume (0–9, through e72-phoned), the bar shows `N/9`.
 
 ### Clock without RTC
 
@@ -247,6 +251,31 @@ incoming route, decodes messages (GSM 7-bit, UCS-2, concatenated) and stores one
 - Typing in the text: see "Text input" above (layout, holding a key, Sym).
 - A sender given as a name (an operator's or a service's) cannot be answered.
 - Sending replies "Message sent" / "Not sent: …" in a toast without freezing the screen.
+
+## Phone (done, `src/phone.c`, `utils/e72-phoned.c`)
+
+Voice calls through the modem firmware's call server; **e72-phoned** places and answers calls, sets up the speech
+path (audio server control `14` with the values Symbian uses in a call) and writes the state for the shell:
+`/run/e72-phoned.call` (calls) and `/run/e72-phoned.audio` (`speaker n mute n volume n`). From a terminal:
+`e72-phoned dial <number>`, `answer`, `hangup`, `volume <0..9|+|->`, `speaker on|off|toggle`, `mute on|off|toggle`.
+
+- **Call screen** on top of every shell screen (`lv_layer_top`), the phone vibrates on an incoming call:
+
+| Call | Keys |
+|---|---|
+| Incoming | Call or Enter: answer, End: reject, voice key: silence |
+| Outgoing / talking | End: hang up, `s`: loudspeaker, `m` or voice key: microphone off/on, side keys: volume 0–9, Menu: options, Esc: hide (Call brings it back) |
+
+- **Phone app**, three tabs (Left/Right): **Dial** (typing a number suggests contacts), **Log** (incoming, outgoing,
+  missed; Call/Enter calls back, Menu: save as a contact, send a message, clear the log), **Contacts** (typing
+  searches; Menu: new contact; Enter: call, message, edit, delete).
+- Files: `/var/lib/e72-phone/contacts` (`name<Tab>number`), `calls.log` (`<start> in|out|missed <seconds> <number>`),
+  `missed` (missed calls not seen yet; opening the log clears it).
+- Call volume: levels 0–9 (firmware gain −44 … −4 dB), stored in `/etc/e72-call.conf` (`VOLUME=`, default 7).
+- Outgoing calls: the SIM card checks every call (SIM toolkit call control), e72-phoned answers "allowed";
+  a number with `+` is sent as international.
+- Limits: the call screen does not show over full-screen programs (games, browser); no ringtone yet (vibration
+  only), no DTMF during a call, no USSD.
 
 ## Browser (done, `browser/`)
 

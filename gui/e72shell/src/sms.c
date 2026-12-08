@@ -275,8 +275,10 @@ static void draw_list(void) {
 		lv_obj_t * name = lv_label_create(r);
 		lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
 		lv_obj_set_size(name, 220, lv_font_get_line_height(font_14));
-		if(th->unread) lv_label_set_text_fmt(name, LV_SYMBOL_ENVELOPE " %s", th->addr);
-		else lv_label_set_text(name, th->addr);
+		const char * who = phone_name(th->addr);
+		if(!who) who = th->addr;
+		if(th->unread) lv_label_set_text_fmt(name, LV_SYMBOL_ENVELOPE " %s", who);
+		else lv_label_set_text(name, who);
 		lv_obj_set_style_text_color(name, th->unread && i != sel ? C_ACCENT : C_TEXT, 0);
 		lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 2);
 		char w[24];
@@ -366,7 +368,8 @@ static void list_key(const kev_t * ev) {
 
 static void draw_thread(void) {
 	char t[96];
-	snprintf(t, sizeof(t), LV_SYMBOL_ENVELOPE " %s", cur);
+	const char * who = phone_name(cur);
+	snprintf(t, sizeof(t), LV_SYMBOL_ENVELOPE " %s", who ? who : cur);
 	status_set_title(t);
 	conv = lv_obj_create(box);
 	lv_obj_remove_style_all(conv);
@@ -606,6 +609,13 @@ static void edit_key(const kev_t * ev) {
 	}
 	}
 	edit_hint();
+}
+
+/* from the Phone app: a new message to this number */
+void sms_compose(const char * to) {
+	shell_show(APP_SMS);
+	if(!to || !strcmp(to, "-")) to = "";
+	open_editor(to);
 }
 
 /* ---------- common ---------- */

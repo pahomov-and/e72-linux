@@ -123,6 +123,7 @@ void shell_show(int which) {
 	settings_show(which == APP_SETTINGS);
 	sound_show(which == APP_SOUND);
 	sms_show(which == APP_SMS);
+	phone_show(which == APP_PHONE);
 	home_show(which == APP_HOME);
 }
 
@@ -132,6 +133,7 @@ void shell_launch(const app_t * a) {
 	if(!strcmp(a->builtin, "settings")) { shell_show(APP_SETTINGS); return; }
 	if(!strcmp(a->builtin, "sound")) { shell_show(APP_SOUND); return; }
 	if(!strcmp(a->builtin, "sms")) { shell_show(APP_SMS); return; }
+	if(!strcmp(a->builtin, "phone")) { shell_show(APP_PHONE); return; }
 	if(a->builtin[0]) { shell_toast("%s: unknown built-in", a->name); return; }
 	if(a->terminal) { term_new(a->name, a->exec, a->cwd, a->trackpad, a->font, a->cpu); return; }
 	run_fullscreen(a);
@@ -146,7 +148,9 @@ static void ofn_key(uint32_t code) {   /* trackpad slides in arrows mode */
 }
 
 static void dispatch(const kev_t * ev) {
+	if(phone_call_key(ev)) return;     /* a call ringing / dialing / talking: its screen takes the keys */
 	if(volume_key(ev, true)) return;   /* side keys: the same everywhere */
+	if(ev->code == '\t' && app == APP_HOME && !menu_active() && phone_call_unhide()) return;
 	/* pointer mode: the navi centre clicks where the cursor is (home screen) */
 	if(ev->code == LV_KEY_ENTER && ev->scan == NAVI_SCAN && app == APP_HOME && !menu_active() && ofn_click(true)) {
 		lv_timer_t * t = lv_timer_create(click_release, 120, NULL);
@@ -164,6 +168,7 @@ static void dispatch(const kev_t * ev) {
 	else if(app == APP_SETTINGS) settings_key(ev);
 	else if(app == APP_SOUND) sound_key(ev);
 	else if(app == APP_SMS) sms_key(ev);
+	else if(app == APP_PHONE) phone_key(ev);
 	else if(app == APP_WIFI) { if(ev->code == K_CLOSE) shell_show(APP_HOME); else wifi_key(ev); }
 	else home_key(ev);
 }
@@ -233,6 +238,7 @@ int main(int argc, char ** argv) {
 	settings_init(g_body);
 	sound_init(g_body);
 	sms_init(g_body);
+	phone_init(g_body);
 	ofn_init(scr);
 	shell_show(APP_HOME);
 	lv_obj_move_foreground(toast);

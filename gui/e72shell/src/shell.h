@@ -104,7 +104,7 @@ int term_pollfds(struct pollfd * p, int max);
 void term_io(void);              /* read every pty, render the visible tab */
 
 /* ---- main.c ---- */
-enum { APP_HOME, APP_TERM, APP_WIFI, APP_SETTINGS, APP_SOUND, APP_SMS };
+enum { APP_HOME, APP_TERM, APP_WIFI, APP_SETTINGS, APP_SOUND, APP_SMS, APP_PHONE };
 void shell_hint(const char * text);   /* bottom line; NULL hides it */
 
 /* ---- Wi-Fi manager (wifi.c) ---- */
@@ -157,6 +157,19 @@ void status_layout(bool uk);   /* status.c: "UK" in the bar */
 void sms_init(lv_obj_t * parent);
 void sms_show(bool on);
 void sms_key(const kev_t * ev);
+void sms_compose(const char * to);   /* the editor with this recipient */
+
+/* ---- Phone (phone.c): the call screen, dial pad, call log, contacts through e72-phoned ---- */
+void phone_init(lv_obj_t * parent);
+void phone_show(bool on);
+void phone_key(const kev_t * ev);
+bool phone_call_key(const kev_t * ev);   /* the call screen's keys: true = taken */
+bool phone_call_unhide(void);            /* the Call key with a hidden call screen */
+bool phone_in_call(void);                /* ringing, dialing or talking */
+bool phone_call_hidden(void);
+int phone_missed(void);                  /* missed calls not seen yet */
+void phone_open_log(void);
+const char * phone_name(const char * number);   /* the contact's name, NULL */
 char kbd_letter(int raw);      /* kbd.c: the letter on a key, 0 = not a letter key */
 char kbd_fn_char(int raw);     /* kbd.c: its Fn character */
 

@@ -4,7 +4,9 @@
  * (LEVEL=0..100, MUTE=0|1) for every program; with a sound card it is applied
  * to the card's playback mixer straight through the ALSA control ioctls (no
  * alsa-lib, no amixer fork). Without a card (the E72 has none yet: the audio
- * goes through the modem DSP, docs/audio.md) only the level is kept. */
+ * goes through the modem DSP, docs/audio.md) only the level is kept.
+ * During a voice call the up / down keys set the call volume instead: e72-phoned's level 0..9 (the modem's
+ * speech gain, /etc/e72-call.conf), asked over its control socket. */
 #include "shell.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -13,10 +15,16 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <sound/asound.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 
 #define CONF "/etc/e72-volume"
 #define CTL "/dev/snd/controlC0"
 #define STEP 5
+#define PHONED_SOCK "/run/e72-phoned.sock"
+#define CALL_F "/run/e72-phoned.call"
+#define CALL_MAX 9
 
 static int level = 60;
 static bool muted;
@@ -163,6 +171,53 @@ static void popup(bool card) {
 	lv_timer_resume(hide_t);
 }
 
+/* a call with speech: e72-phoned's state word (/run/e72-phoned.call) */
+static bool in_call(void) {
+	static const char * talk[] = {"answered", "active", "holding", "held", "retrieving", "reconnecting", "swapping"};
+	char s[32] = "";
+	FILE * f = fopen(CALL_F, "r");
+	if(!f) return false;
+	if(!fgets(s, sizeof(s), f)) s[0] = 0;
+	fclose(f);
+	for(unsigned i = 0; i < sizeof(talk) / sizeof(talk[0]); i++)
+		if(!strncmp(s, talk[i], strlen(talk[i]))) return true;
+	return false;
+}
+
+/* "volume +" / "volume -" to e72-phoned: the new call level, -1 on failure */
+static int call_volume(const char * arg) {
+	int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_un a = {.sun_family = AF_UNIX};
+	snprintf(a.sun_path, sizeof(a.sun_path), "%s", PHONED_SOCK);
+	if(c < 0 || connect(c, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		if(c >= 0) close(c);
+		return -1;
+	}
+	struct timeval tv = {1, 0};
+	setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	char req[16], r[32] = "";
+	int n = snprintf(req, sizeof(req), "volume %s\n", arg);
+	if(write(c, req, (size_t)n) == n) {
+		shutdown(c, SHUT_WR);
+		ssize_t k = read(c, r, sizeof(r) - 1);
+		r[k > 0 ? k : 0] = 0;
+	}
+	close(c);
+	return strncmp(r, "ok ", 3) ? -1 : atoi(r + 3);
+}
+
+static void popup_call(int l) {
+	if(!osd) osd_create();
+	lv_label_set_text(osd_icon, LV_SYMBOL_CALL);
+	lv_bar_set_value(osd_bar, l * 100 / CALL_MAX, LV_ANIM_OFF);
+	lv_obj_set_style_bg_color(osd_bar, C_ACCENT, LV_PART_INDICATOR);
+	lv_label_set_text_fmt(osd_pct, "%d/%d", l, CALL_MAX);
+	lv_obj_set_hidden(osd, false);
+	lv_obj_move_foreground(osd);
+	lv_timer_reset(hide_t);
+	lv_timer_resume(hide_t);
+}
+
 void volume_init(void) {
 	load();
 	show(apply());
@@ -176,6 +231,11 @@ void volume_status(lv_obj_t * bar) {
 int volume_level(void) { return muted ? 0 : level; }
 
 bool volume_key(const kev_t * ev, bool osd_on) {
+	if((ev->code == K_VOLUP || ev->code == K_VOLDN) && in_call()) {
+		int l = call_volume(ev->code == K_VOLUP ? "+" : "-");
+		if(l >= 0 && osd_on) popup_call(l);
+		return true;
+	}
 	if(ev->code == K_VOLUP) { level = level + STEP > 100 ? 100 : level + STEP; muted = false; }
 	else if(ev->code == K_VOLDN) { level = level - STEP < 0 ? 0 : level - STEP; }
 	else if(ev->code == K_VOICE) muted = !muted;

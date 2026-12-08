@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Phone
+Comment=Calls: dial, call log, contacts (e72-phoned)
+Icon=call
+X-E72-Builtin=phone
+Exec=true
