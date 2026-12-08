@@ -29,6 +29,11 @@
  *
  *   e72-phoned [-f]                     daemon (-f: stay in the foreground, log to stderr)
  *   e72-phoned send <number> [text...]  send through the running daemon (no text: read it from stdin)
+ *   e72-phoned dial <number> | answer | hangup   voice calls through the running daemon
+ *
+ * Calls: the daemon subscribes to the call server's indications (legacy resource 0x01), keeps
+ * /run/e72-phoned.call ("idle" or "<state> <id> in|out <since> <number>") for the shell's call screen,
+ * dials, answers, releases (an incoming call not answered yet is rejected as busy).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -67,6 +72,8 @@
 #define PID_F VAR_RUN "/e72-phoned.pid"
 
 #define PN_SMS 0x02
+#define PN_CALL 0x01
+#define PN_COMMGR 0x10
 #define SMS_OBJ 0x07	/* the object the firmware's MT routing points at */
 
 /* SMS server messages (oFono drivers/isimodem/sms.h) */
@@ -93,6 +100,8 @@
 #define PN_ATK 0x5a
 #define ATK_SMS_CONTROL_REQ 0x35
 #define ATK_SMS_CONTROL_RESP 0x36
+#define ATK_CALL_CONTROL_REQ 0x0e	/* from the call server (00:30) before every outgoing call */
+#define ATK_CALL_CONTROL_RESP 0x0f
 
 #define MAX_PARTS 10
 #define TEXT_MAX (MAX_PARTS * 160 * 4 + 1)	/* UTF-8 of the longest message we send or join */
@@ -388,26 +397,37 @@ static void scts_decode(const uint8_t *t, char *out, size_t sz)
 
 /* ---------------------------------------------------------------- Phonet */
 
-static int pn_send(const uint8_t *m, size_t n)
+static int pn_send(uint8_t res, const uint8_t *m, size_t n)
 {
-	struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = 0, .spn_resource = PN_SMS};
+	struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = 0, .spn_resource = res};
 	if (sendto(pn, m, n, 0, (void *)&to, sizeof(to)) < 0) {
-		logf_("send to the SMS server: %s", strerror(errno));
+		logf_("send to resource %02x: %s", res, strerror(errno));
 		return -1;
 	}
 	return 0;
 }
 
 static void handle_isi(const uint8_t *m, ssize_t n, const struct sockaddr_pn *from);
+static void call_ind(const uint8_t *m, ssize_t n);
+static const char *call_dial(const char *number);
+static const char *call_answer(void);
+static const char *call_hangup(void);
+static const char *audio_route(const char *arg);
+static int call_volume_set(const char *arg);
+static const char *call_speaker_set(const char *arg);
+static const char *call_mute_set(const char *arg);
+static void audio_state_write(void);
+static int audio_extra_id = -1, audio_extra_val;	/* one more control sub-block, `e72-phoned ctl <id> <value>` (development) */
+static int audio_app;	/* the registered audio application, defined with the speech path below */
 
 /* send a request and wait for the response with the same transaction id and message id `resp`;
  * everything else that arrives meanwhile is handled as usual */
-static ssize_t request(uint8_t *m, size_t n, uint8_t resp, uint8_t *r, size_t rsz, int timeout_ms)
+static ssize_t request(uint8_t res, uint8_t *m, size_t n, uint8_t resp, uint8_t *r, size_t rsz, int timeout_ms)
 {
 	m[0] = tid++;
 	if (!tid)
 		tid = 1;
-	if (pn_send(m, n) < 0)
+	if (pn_send(res, m, n) < 0)
 		return -1;
 	struct timespec t0, t;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -427,7 +447,7 @@ static ssize_t request(uint8_t *m, size_t n, uint8_t resp, uint8_t *r, size_t rs
 		/* the SMS server answers some requests (SMS_MESSAGE_SEND_REQ) with another resource
 		 * byte (0x5a seen): match its object, the transaction id and the message id */
 		if (r[0] == m[0] && r[1] == resp &&
-		    (from.spn_resource == PN_SMS || (from.spn_dev == 0 && from.spn_obj == sms_obj))) {
+		    (from.spn_resource == res || (res == PN_SMS && from.spn_dev == 0 && from.spn_obj == sms_obj))) {
 			if (from.spn_resource == PN_SMS && from.spn_dev == 0)
 				sms_obj = from.spn_obj;
 			return k;
@@ -446,7 +466,7 @@ static void deliver_report(int ok)
 	m[0] = tid++;
 	if (!tid)
 		tid = 1;
-	pn_send(m, sizeof(m));	/* the response is logged by handle_isi */
+	pn_send(PN_SMS, m, sizeof(m));	/* the response is logged by handle_isi */
 }
 
 /* a short stable key of a concatenated message: sender, reference, part count */
@@ -654,10 +674,34 @@ static void atk_sms_control(const uint8_t *m, const struct sockaddr_pn *from)
 		logf_("MO SMS control: allowed");
 }
 
+/* Call control by the SIM (3GPP 31.111 7.3.1), asked by the call server before it sets up an outgoing
+ * call: tid, 0x0e, 0, sub block count, sub block 0xa0 with the dialled number. Without an answer the
+ * CALL_CREATE_REQ never gets its response. The answer: tid, 0x0f, result, 0 sub blocks. Unlike MO SMS
+ * control, result 1 is "allowed" here; 0 and 0x80 make the server refuse the call (cause type 2, cause
+ * 0x21 = SIMATKCC_REJECTED), 3 gets no answer (tried on the phone, 2026-12-08, dialling "1"). */
+static void atk_call_control(const uint8_t *m, const struct sockaddr_pn *from)
+{
+	uint8_t r[] = {m[0], ATK_CALL_CONTROL_RESP, 0x01 /* allowed */, 0};
+	struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = from->spn_dev, .spn_obj = from->spn_obj,
+				 .spn_resource = PN_ATK};
+	if (sendto(pn, r, sizeof(r), 0, (void *)&to, sizeof(to)) < 0)
+		logf_("call control answer: %s", strerror(errno));
+	else
+		logf_("call control: allowed");
+}
+
 static void handle_isi(const uint8_t *m, ssize_t n, const struct sockaddr_pn *from)
 {
 	if (from->spn_resource == PN_ATK && n >= 2 && m[1] == ATK_SMS_CONTROL_REQ) {
 		atk_sms_control(m, from);
+		return;
+	}
+	if (from->spn_resource == PN_ATK && n >= 2 && m[1] == ATK_CALL_CONTROL_REQ) {
+		atk_call_control(m, from);
+		return;
+	}
+	if (from->spn_resource == PN_CALL) {
+		call_ind(m, n);
 		return;
 	}
 	if (from->spn_resource == PN_SMS && from->spn_dev == 0 && sms_obj < 0)
@@ -719,7 +763,7 @@ static const char *submit(const uint8_t *tpdu, size_t tlen, int more)
 #ifdef E72_HOST_TEST
 	return host_test_submit(m, 12 + sb);
 #endif
-	ssize_t n = request(m, 12 + sb, SMS_MESSAGE_SEND_RESP, r, sizeof(r), 15000);
+	ssize_t n = request(PN_SMS, m, 12 + sb, SMS_MESSAGE_SEND_RESP, r, sizeof(r), 15000);
 	if (n < 0)
 		return "no response from the modem";
 	for (ssize_t i = 4; i + 5 <= n && r[i + 1] >= 2; i += r[i + 1])
@@ -860,7 +904,53 @@ static void control(int c)
 	req[n] = 0;
 	char reply[96];
 	char *nl = strchr(req, '\n');
-	if (strncmp(req, "send ", 5) || !nl)
+	if (!strncmp(req, "dial ", 5) || !strncmp(req, "answer", 6) || !strncmp(req, "hangup", 6)) {
+		if (nl)
+			*nl = 0;
+		const char *err = req[0] == 'd' ? call_dial(req + 5) : req[0] == 'a' ? call_answer() : call_hangup();
+		if (err)
+			logf_("%s: %s", req, err);
+		snprintf(reply, sizeof(reply), err ? "error %s\n" : "ok\n", err);
+	} else if (!strncmp(req, "mute", 4)) {
+		const char *r = call_mute_set(req + (req[4] == ' ' ? 5 : 4));
+		snprintf(reply, sizeof(reply), r[0] == 'o' ? "ok %s\n" : "error %s\n", r);
+	} else if (!strncmp(req, "speaker", 7)) {
+		const char *r = call_speaker_set(req + (req[7] == ' ' ? 8 : 7));
+		snprintf(reply, sizeof(reply), r[0] == 'o' ? "ok %s\n" : "error %s\n", r);
+	} else if (!strncmp(req, "volume", 6)) {
+		snprintf(reply, sizeof(reply), "ok %d\n", call_volume_set(req + (req[6] == ' ' ? 7 : 6)));
+	} else if (!strncmp(req, "ctl ", 4)) {
+		char *e;
+		audio_extra_id = (int)strtol(req + 4, &e, 0);
+		audio_extra_val = (int)strtol(e, NULL, 0);
+		logf_("speech: extra control %02x = %02x for the next control", audio_extra_id & 0xff, audio_extra_val & 0xff);
+		snprintf(reply, sizeof(reply), "ok\n");
+	} else if (!strncmp(req, "route ", 6)) {
+		if (nl)
+			*nl = 0;
+		const char *err = audio_route(req + 6);
+		snprintf(reply, sizeof(reply), err ? "error %s\n" : "ok\n", err);
+	} else if (!strncmp(req, "isi ", 4)) {	/* debugging: "isi <resource> <byte>..." in hex */
+		uint8_t m[64];
+		char *p = req + 4, *e;
+		unsigned long res = strtoul(p, &e, 16);
+		size_t k = 0;
+		for (p = e; k < sizeof(m); p = e) {
+			while (*p == ' ')
+				p++;
+			if (!strncmp(p, "app", 3)) {	/* the audio application registered for the call */
+				m[k++] = (uint8_t)(audio_app > 0 ? audio_app : 0);
+				e = p + 3;
+				continue;
+			}
+			unsigned long v = strtoul(p, &e, 16);
+			if (e == p)
+				break;
+			m[k++] = (uint8_t)v;
+		}
+		logf_("isi: %zu byte(s) to resource %02lx", k, res);
+		snprintf(reply, sizeof(reply), k >= 2 && res < 256 && pn_send((uint8_t)res, m, k) == 0 ? "ok\n" : "error\n");
+	} else if (strncmp(req, "send ", 5) || !nl)
 		snprintf(reply, sizeof(reply), "error bad request\n");
 	else {
 		*nl = 0;
@@ -878,6 +968,552 @@ static void control(int c)
 	}
 	if (write(c, reply, strlen(reply)) < 0)
 		logf_("control reply: %s", strerror(errno));
+}
+
+/* ---------------------------------------------------------------- voice calls */
+
+/* the call server (legacy resource 0x01, ISI 7.20; oFono drivers/isimodem/voicecall.c). Its indications
+ * reach the objects subscribed to it through the Phonet communication manager. One call at a time. */
+#define PNS_SUBSCRIBED_RESOURCES_IND 0x10
+#define CALL_CREATE_REQ 0x01
+#define CALL_CREATE_RESP 0x02
+#define CALL_COMING_IND 0x03
+#define CALL_MO_ALERT_IND 0x04
+#define CALL_MT_ALERT_IND 0x05
+#define CALL_ANSWER_REQ 0x07
+#define CALL_ANSWER_RESP 0x08
+#define CALL_RELEASE_REQ 0x09
+#define CALL_RELEASE_RESP 0x0a
+#define CALL_RELEASE_IND 0x0b
+#define CALL_TERMINATED_IND 0x0c
+#define CALL_STATUS_IND 0x0f
+/* sub blocks */
+#define CALL_ORIGIN_ADDRESS 0x01
+#define CALL_DESTINATION_ADDRESS 0x03
+#define CALL_MODE 0x07
+#define CALL_CAUSE 0x08
+#define CALL_STATUS 0x0a
+#define CALL_ORIGIN_INFO 0x0e
+#define CALL_MODE_SPEECH 0x01
+#define CALL_GSM_PRESENTATION_DEFAULT 0x07
+#define CALL_CAUSE_TYPE_CLIENT 0x01
+#define CALL_CAUSE_RELEASE_BY_USER 0x03
+#define CALL_CAUSE_BUSY_USER_REQUEST 0x04
+#define CALL_F VAR_RUN "/e72-phoned.call"
+
+static const char *const call_states[] = {
+	"idle", "dialing", "incoming", "proceeding", "alerting", "ringing", "waiting", "answered", "active",
+	"ending", "ending", "holding", "held", "retrieving", "reconnecting", "ended", "swapping",
+};
+static struct {
+	int id;		/* 1..7, 0 = no call */
+	int status;	/* CALL_STATUS_* */
+	bool incoming;
+	char number[48];
+	time_t since;	/* when it became active */
+	time_t start;	/* when it began (the call log) */
+} call;
+
+/* The call log, for the shell's Phone app: one line per finished call,
+ *   <start> in|out|missed <seconds talked> <number or ->
+ * in /var/lib/e72-phone/calls.log (private: numbers); /var/lib/e72-phone/missed holds the count of missed
+ * calls not seen yet (the Phone app writes 0 when its log is looked at, the status bar shows it). */
+#define CALLS_LOG "/var/lib/e72-phone/calls.log"
+#define MISSED_F "/var/lib/e72-phone/missed"
+static void call_log_end(void)
+{
+	if (!call.start)
+		return;
+	bool missed = call.incoming && !call.since;
+	char b[128];
+	int l = snprintf(b, sizeof(b), "%lld %s %lld %s\n", (long long)call.start,
+			 missed ? "missed" : call.incoming ? "in" : "out",
+			 call.since ? (long long)(time(NULL) - call.since) : 0LL, call.number[0] ? call.number : "-");
+	int fd = open(CALLS_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		if (write(fd, b, (size_t)l) != l)
+			logf_("call log: %s", strerror(errno));
+		close(fd);
+	}
+	if (missed) {
+		int n = 0;
+		FILE *f = fopen(MISSED_F, "r");
+		if (f) {
+			if (fscanf(f, "%d", &n) != 1)
+				n = 0;
+			fclose(f);
+		}
+		char c[16];
+		int k = snprintf(c, sizeof(c), "%d\n", n + 1);
+		write_file(MISSED_F, c, k);
+	}
+	call.start = 0;
+}
+
+/* /run/e72-phoned.call: "idle", or "<state> <id> in|out <since> <number>" (since: the time it became
+ * active, 0 before); read by the shell's call screen */
+static void call_write(void)
+{
+	char b[128];
+	int l;
+	if (!call.id)
+		l = snprintf(b, sizeof(b), "idle\n");
+	else
+		l = snprintf(b, sizeof(b), "%s %d %s %lld %s\n",
+			     call.status < (int)(sizeof(call_states) / sizeof(call_states[0])) ? call_states[call.status] : "unknown",
+			     call.id, call.incoming ? "in" : "out", (long long)call.since, call.number[0] ? call.number : "-");
+	write_file(CALL_F, b, l);
+}
+
+/* an address sub block: id, len, type, presentation, ?, length in characters, UTF-16BE */
+static void call_address(const uint8_t *sb, size_t len, char *out, size_t sz)
+{
+	if (len < 6)
+		return;
+	size_t n = sb[5], o = 0;
+	if ((sb[2] & 0x70) == 0x10 && sz > 1)	/* the number type: international (0x11 = +, ISDN plan) */
+		out[o++] = '+';
+	for (size_t i = 0; i < n && 6 + 2 * i + 1 < len && o + 1 < sz; i++) {
+		uint8_t c = sb[6 + 2 * i + 1];
+		if (!sb[6 + 2 * i] && c >= ' ' && c < 127)
+			out[o++] = (char)c;
+	}
+	out[o] = 0;
+}
+
+static void call_subscribe(void)
+{
+	uint8_t m[] = {0, PNS_SUBSCRIBED_RESOURCES_IND, 1, PN_CALL};
+	if (pn_send(PN_COMMGR, m, sizeof(m)) == 0)
+		logf_("subscribed to the call server's indications");
+}
+
+static void call_ind(const uint8_t *m, ssize_t n)
+{
+	if (n < 4)
+		return;
+	int id = m[2] & 7;
+	int status = -1;
+	char number[48] = "";
+	bool incoming = m[1] == CALL_COMING_IND;
+	for (ssize_t i = 4; i + 2 <= n && m[i + 1] >= 2 && i + m[i + 1] <= n; i += m[i + 1]) {
+		const uint8_t *sb = m + i;
+		if (sb[0] == CALL_STATUS)
+			status = sb[2];
+		else if (sb[0] == CALL_ORIGIN_ADDRESS) {
+			call_address(sb, sb[1], number, sizeof(number));
+			incoming = true;
+		} else if (sb[0] == CALL_DESTINATION_ADDRESS && !number[0])
+			call_address(sb, sb[1], number, sizeof(number));
+		else if (sb[0] == CALL_CAUSE && sb[1] >= 4 && sb[3])
+			logf_("call %d: cause type %u, cause %02x", id, sb[2], sb[3]);
+	}
+	if (m[1] == CALL_COMING_IND && status < 0)
+		status = 0x02;
+	switch (m[1]) {
+	case CALL_STATUS_IND:
+	case CALL_COMING_IND:
+	case CALL_MO_ALERT_IND:
+	case CALL_MT_ALERT_IND:
+		break;
+	case CALL_RELEASE_IND:
+		break;
+	case CALL_TERMINATED_IND:
+		if (status < 0)
+			status = 0x0f;
+		break;
+	case 0x10:	/* sent around a call's start and end, no use for it yet */
+		return;
+	default: {
+		char hx[3 * 32 + 1] = "";
+		for (ssize_t i = 0; i < n && i < 32; i++)
+			snprintf(hx + 3 * i, 4, " %02x", m[i]);
+		logf_("call server message %02x ignored (%zd bytes:%s)", m[1], n, hx);
+		return;
+	}
+	}
+	if (!id)
+		return;
+	if (call.id != id) {	/* a new call; the tail of an ended one is not */
+		if (status < 0 || status == 0x00 || status == 0x09 || status == 0x0a || status == 0x0f)
+			return;
+		memset(&call, 0, sizeof(call));
+		call.id = id;
+		call.incoming = incoming;
+		call.start = time(NULL);
+	}
+	if (incoming)
+		call.incoming = true;
+	if (number[0])
+		snprintf(call.number, sizeof(call.number), "%s", number);
+	if (status >= 0 && status != call.status) {
+		call.status = status;
+		if (status == 0x08 && !call.since)
+			call.since = time(NULL);
+		logf_("call %d %s: %s %s", id, call.incoming ? "from" : "to", call.number,
+		      status < (int)(sizeof(call_states) / sizeof(call_states[0])) ? call_states[status] : "?");
+	}
+	if (call.status == 0x00 || call.status == 0x0f) {
+		call_log_end();
+		call.id = 0;
+	}
+	call_write();
+}
+
+/* The speech path. Under Symbian its audio policy told the firmware's audio server (resource 0x0b)
+ * where a call's speech goes; without it the firmware switches the earpiece codec on and off again
+ * and the call stays silent. As the E6 runtime does (upstream modem-call/modem-answer): register an
+ * audio application once the call is answered, send one control message (0c = the output, 0d = 1 for
+ * the microphone), unregister when the call is over. `e72-phoned route <n>` changes the output
+ * during a call (development). */
+#define PN_AUDIO 0x0b
+#define AUDIO_REGISTER_REQ 0x00
+#define AUDIO_REGISTER_RESP 0x01
+#define AUDIO_UNREGISTER_REQ 0x04
+#define AUDIO_UNREGISTER_RESP 0x05
+#define AUDIO_CONTROL_REQ 0x14
+#define AUDIO_CONTROL_RESP 0x15
+static int audio_app;		/* registered application, 0 = none */
+static int audio_output = 1;	/* control 0c */
+/* Development: `e72-phoned ctl <id> <value>` adds one sub-block to the control message (-1 = none). The
+ * firmware refuses some ids for the whole message (1e, the speech codec class: reply 16 <app> 04). */
+
+static const char *audio_control(void)
+{
+	/* the values Symbian leaves in a call (RAM dump in a Symbian call, parameter table c6821a8c, function 5 =
+	 * parameter 0x1d + id): 0d = 1 and 0e = 0 (E6 had 0e = 1 and 05 = 0x21: the uplink stayed silent) */
+	static const uint8_t set[9][2] = {{0x00, 1}, {0x02, 1}, {0x07, 1}, {0x08, 1}, {0x0c, 0}, {0x06, 1}, {0x05, 0}, {0x0d, 1}, {0x0e, 0}};
+	int n = audio_extra_id >= 0 ? 10 : 9;
+	uint8_t m[8 + 10 * 8] = {0, AUDIO_CONTROL_REQ, (uint8_t)audio_app, 0x05, 0, 0, 0, (uint8_t)n}, r[64];
+	for (int i = 0; i < n; i++) {
+		uint8_t *sb = m + 8 + 8 * i;
+		sb[0] = 0x03;
+		sb[1] = 8;
+		if (i == 9) {
+			sb[2] = (uint8_t)audio_extra_id;
+			sb[5] = (uint8_t)audio_extra_val;
+			continue;
+		}
+		sb[2] = set[i][0];
+		sb[5] = set[i][0] == 0x0c ? (uint8_t)audio_output : set[i][1];
+	}
+	ssize_t k = request(PN_AUDIO, m, 8 + 8 * (size_t)n, AUDIO_CONTROL_RESP, r, sizeof(r), 3000);
+	if (k < 4)
+		return "no response from the audio server";
+	if (r[3]) {
+		static char why[48];
+		snprintf(why, sizeof(why), "audio server status %02x", r[3]);
+		return why;
+	}
+	return NULL;
+}
+
+/* The call volume: control function 1, id 0 = parameter 03, levels 0..9. The firmware turns it into the
+ * DSP speech gain (parameter 04): 0 = -44 dB, 1 = -40, 2 = -32, 3 = -28, then +4 dB a step up to
+ * 9 = -4 dB; 10 and up are refused. Symbian had 9 in a call, the E6 set (no function 1) left 1.
+ * Kept in /etc/e72-call.conf (VOLUME=n); `e72-phoned volume <0..9|+|->`, the side keys in e72shell. */
+#define CALL_CONF "/etc/e72-call.conf"
+#define CALL_VOLUME_MAX 9
+static int call_volume = 7;
+
+static void call_volume_load(void)
+{
+	FILE *f = fopen(CALL_CONF, "r");
+	char l[64];
+	while (f && fgets(l, sizeof(l), f))
+		if (!strncmp(l, "VOLUME=", 7))
+			call_volume = atoi(l + 7);
+	if (f)
+		fclose(f);
+	if (call_volume < 0)
+		call_volume = 0;
+	if (call_volume > CALL_VOLUME_MAX)
+		call_volume = CALL_VOLUME_MAX;
+}
+
+static void call_volume_save(void)
+{
+	FILE *f = fopen(CALL_CONF ".tmp", "w");
+	if (!f)
+		return;
+	fprintf(f, "VOLUME=%d\n", call_volume);
+	if (fclose(f) == 0)
+		rename(CALL_CONF ".tmp", CALL_CONF);
+}
+
+static const char *audio_volume(void)
+{
+	uint8_t m[16] = {0, AUDIO_CONTROL_REQ, (uint8_t)audio_app, 0x01, 0, 0, 0, 1,
+			 0x03, 8, 0x00, 0, 0, (uint8_t)call_volume, 0, 0}, r[64];
+	ssize_t k = request(PN_AUDIO, m, sizeof(m), AUDIO_CONTROL_RESP, r, sizeof(r), 3000);
+	if (k < 4)
+		return "no response from the audio server";
+	return r[3] ? "refused by the audio server" : NULL;
+}
+
+/* "volume <0..9|+|->": the new level, applied at once during a call */
+static int call_volume_set(const char *arg)
+{
+	int v = call_volume;
+	if (*arg == '+')
+		v++;
+	else if (*arg == '-')
+		v--;
+	else if (*arg >= '0' && *arg <= '9')
+		v = atoi(arg);
+	if (v < 0)
+		v = 0;
+	if (v > CALL_VOLUME_MAX)
+		v = CALL_VOLUME_MAX;
+	if (v != call_volume) {
+		call_volume = v;
+		call_volume_save();
+		audio_state_write();
+		if (audio_app > 0) {
+			const char *err = audio_volume();
+			logf_("speech: volume %d%s%s", call_volume, err ? ": " : "", err ? err : "");
+		}
+	}
+	return call_volume;
+}
+
+/* message 6b, the handset mode: see audio_sync() */
+#define AUDIO_HANDSET_REQ 0x6b
+#define AUDIO_HANDSET_RESP 0x6c
+static int audio_handset = -1;	/* last value sent, -1 = unknown */
+
+/* The loudspeaker in a call (hands-free). Symbian's values (RAM dumps taken in a Symbian call, earpiece and
+ * loudspeaker): handset mode 6b 0 (below), control f5 id 09 = 7 (the earpiece: 1), f6 id 01 = 0x0d (0),
+ * f0 id 01 = 9 (8), f4 id 0c = 1 (3). Control 0c, the playback output, does not move the speech.
+ * Every call starts on the earpiece; `e72-phoned speaker on|off|toggle`. */
+static bool audio_speaker;
+
+static const char *audio_set1(uint8_t function, uint8_t id, int value)
+{
+	uint8_t m[16] = {0, AUDIO_CONTROL_REQ, (uint8_t)audio_app, function, 0, 0, 0, 1,
+			 0x03, 8, id, 0, (uint8_t)(value >> 8), (uint8_t)value, 0, 0}, r[64];
+	ssize_t k = request(PN_AUDIO, m, sizeof(m), AUDIO_CONTROL_RESP, r, sizeof(r), 3000);
+	if (k < 4)
+		return "no response from the audio server";
+	return r[3] ? "refused by the audio server" : NULL;
+}
+
+static const char *audio_output_set(void)
+{
+	static const struct { uint8_t function, id; int earpiece, speaker; } out[] = {
+		{6, 0x01, 0x00, 0x0d}, {5, 0x09, 1, 7}, {0, 0x01, 8, 9}, {4, 0x0c, 3, 1},
+	};
+	const char *err = NULL;
+	for (unsigned i = 0; i < sizeof(out) / sizeof(out[0]) && !err; i++)
+		err = audio_set1(out[i].function, out[i].id, audio_speaker ? out[i].speaker : out[i].earpiece);
+	return err;
+}
+
+/* "speaker on|off|toggle": "on" / "off" (the state), or the error. During a call: the handset mode, then
+ * the output controls, as Symbian orders them (6b first) */
+static const char *call_speaker_set(const char *arg)
+{
+	static char why[64];
+	bool want = audio_speaker;
+	if (!strncmp(arg, "on", 2))
+		want = true;
+	else if (!strncmp(arg, "off", 3))
+		want = false;
+	else if (!strncmp(arg, "toggle", 6))
+		want = !audio_speaker;
+	if (want == audio_speaker)
+		return audio_speaker ? "on" : "off";
+	if (audio_app <= 0)
+		return "no call";
+	audio_speaker = want;
+	uint8_t m[] = {0, AUDIO_HANDSET_REQ, !want, 0x00}, r[16];
+	if (request(PN_AUDIO, m, sizeof(m), AUDIO_HANDSET_RESP, r, sizeof(r), 3000) >= 3)
+		audio_handset = !want;
+	const char *err = audio_output_set();
+	logf_("speech: %s%s%s", want ? "loudspeaker" : "earpiece", err ? ": " : "", err ? err : "");
+	audio_state_write();
+	if (err) {
+		snprintf(why, sizeof(why), "%s", err);
+		return why;
+	}
+	return want ? "on" : "off";
+}
+
+/* The microphone off during a call: control f5 id 0d = 0 (1 = on, Symbian's value in a call); every call
+ * starts with it on. `e72-phoned mute on|off|toggle`. */
+static bool audio_mute;
+
+static const char *call_mute_set(const char *arg)
+{
+	static char why[64];
+	bool want = audio_mute;
+	if (!strncmp(arg, "on", 2))
+		want = true;
+	else if (!strncmp(arg, "off", 3))
+		want = false;
+	else if (!strncmp(arg, "toggle", 6))
+		want = !audio_mute;
+	if (want == audio_mute)
+		return audio_mute ? "on" : "off";
+	if (audio_app <= 0)
+		return "no call";
+	const char *err = audio_set1(5, 0x0d, want ? 0 : 1);
+	logf_("speech: microphone %s%s%s", want ? "off" : "on", err ? ": " : "", err ? err : "");
+	if (err) {
+		snprintf(why, sizeof(why), "%s", err);
+		return why;
+	}
+	audio_mute = want;
+	audio_state_write();
+	return want ? "on" : "off";
+}
+
+/* /run/e72-phoned.audio: "speaker <0|1> mute <0|1> volume <0..9>" for the shell's call screen */
+#define AUDIO_F VAR_RUN "/e72-phoned.audio"
+static void audio_state_write(void)
+{
+	char b[64];
+	int l = snprintf(b, sizeof(b), "speaker %d mute %d volume %d\n", audio_speaker, audio_mute, call_volume);
+	write_file(AUDIO_F, b, l);
+}
+
+/* called from the main loop (not from an indication handler: no request inside another one) */
+/* Message 6b <on> -> 6c: Symbian has 1 in [c6829894] for the whole call and 0 at idle. With 1 the
+ * firmware's codec driver picks the earpiece mode with the digital microphones (c6309294 -> mode 3);
+ * with 0 the earpiece only (mode 2), and the far end hears silence. Set from the first sign of a
+ * call (it must be there before the speech path starts), cleared when no call is left. */
+
+static void audio_sync(void)
+{
+	bool want = call.id && (call.status == 0x07 || call.status == 0x08);
+	if ((!call.id || call.status == 0x00 || call.status == 0x0f) && (audio_speaker || audio_mute)) {
+		audio_speaker = audio_mute = false;	/* the next call: earpiece, microphone on */
+		audio_state_write();
+	}
+	bool handset = call.id && call.status != 0x00 && call.status != 0x0f && !audio_speaker;
+	uint8_t r[64];
+	if (handset != (audio_handset == 1)) {
+		uint8_t m[] = {0, AUDIO_HANDSET_REQ, handset, 0x00};
+		ssize_t k = request(PN_AUDIO, m, sizeof(m), AUDIO_HANDSET_RESP, r, sizeof(r), 3000);
+		audio_handset = k >= 3 ? handset : -1;
+		if (k < 3)
+			logf_("speech: handset mode %d: no response", handset);
+	}
+	if (want && !audio_app) {
+		uint8_t m[] = {0, AUDIO_REGISTER_REQ, 0x01, 0x00};
+		ssize_t k = request(PN_AUDIO, m, sizeof(m), AUDIO_REGISTER_RESP, r, sizeof(r), 3000);
+		if (k < 4 || !r[2] || r[3]) {
+			logf_("speech: audio server registration failed (%s)", k < 4 ? "no response" : "refused");
+			audio_app = -1;	/* not again for this call */
+			return;
+		}
+		audio_app = r[2];
+		const char *err = audio_control();
+		logf_("speech: app %02x, output %d %s%s", audio_app, audio_output, err ? "not set: " : "set", err ? err : "");
+		const char *verr = audio_volume();
+		logf_("speech: volume %d%s%s", call_volume, verr ? ": " : "", verr ? verr : "");
+		const char *oerr = audio_output_set();
+		logf_("speech: %s%s%s", audio_speaker ? "loudspeaker" : "earpiece", oerr ? ": " : "", oerr ? oerr : "");
+	} else if (!want && audio_app) {
+		if (audio_app > 0) {
+			uint8_t m[] = {0, AUDIO_UNREGISTER_REQ, (uint8_t)audio_app, 0x00, 0x00};
+			request(PN_AUDIO, m, sizeof(m), AUDIO_UNREGISTER_RESP, r, sizeof(r), 3000);
+			logf_("speech: released");
+		}
+		audio_app = 0;
+	}
+}
+
+static const char *audio_route(const char *arg)
+{
+	char *e;
+	long v = strtol(arg, &e, 0);
+	if (e == arg || v < 0 || v > 255)
+		return "bad output";
+	audio_output = (int)v;
+	if (audio_app <= 0)
+		return NULL;	/* used by the next call */
+	const char *err = audio_control();
+	logf_("speech: output %d %s%s", audio_output, err ? "not set: " : "set", err ? err : "");
+	return err;
+}
+
+/* a call request; NULL or the reason */
+static const char *call_request(uint8_t *m, size_t n, uint8_t resp)
+{
+	uint8_t r[128];
+	ssize_t k = request(PN_CALL, m, n, resp, r, sizeof(r), 10000);
+	if (k < 0)
+		return "no response from the modem";
+	for (ssize_t i = 4; i + 4 <= k && r[i + 1] >= 2; i += r[i + 1])
+		if (r[i] == CALL_CAUSE && r[i + 3]) {
+			static char why[48];
+			snprintf(why, sizeof(why), "cause type %u, cause %02x", r[i + 2], r[i + 3]);
+			/* a release answers with the cause it was given */
+			if (!(resp == CALL_RELEASE_RESP && (r[i + 3] == CALL_CAUSE_RELEASE_BY_USER ||
+							    r[i + 3] == CALL_CAUSE_BUSY_USER_REQUEST)))
+				return why;
+		}
+	if (resp == CALL_CREATE_RESP && k >= 3 && (r[2] & 7)) {
+		memset(&call, 0, sizeof(call));
+		call.id = r[2] & 7;
+		call.status = 0x01;
+		call.start = time(NULL);
+		call_write();
+	}
+	return NULL;
+}
+
+static const char *call_dial(const char *number)
+{
+	size_t len = strlen(number);
+	if (!len || len > 20)
+		return "bad number";
+	for (size_t i = 0; i < len; i++)
+		if (!strchr("+0123456789*#", number[i]))
+			return "bad number";
+	if (call.id)
+		return "a call is in progress";
+	/* "+<digits>": type international (0x11) and the digits without the '+' (with it the server refuses
+	 * the address, cause 0x0c), as oFono's isimodem does */
+	bool intl = number[0] == '+';
+	const char *digits = number + intl;
+	size_t dlen = len - intl;
+	if (!dlen)
+		return "bad number";
+	size_t sub = (6 + 2 * dlen + 3) & ~(size_t)3;
+	uint8_t m[64] = {0, CALL_CREATE_REQ, 0 /* no id */, 3,
+			 CALL_MODE, 4, CALL_MODE_SPEECH, 0,
+			 CALL_ORIGIN_INFO, 8, CALL_GSM_PRESENTATION_DEFAULT, 0, 0, 0, 0, 0,
+			 CALL_DESTINATION_ADDRESS, (uint8_t)sub, intl ? 0x11 : 0x01, 0, 0, (uint8_t)dlen};
+	for (size_t i = 0; i < dlen; i++)
+		m[22 + 2 * i + 1] = (uint8_t)digits[i];
+	const char *err = call_request(m, 16 + sub, CALL_CREATE_RESP);
+	if (!err) {
+		call.incoming = false;
+		snprintf(call.number, sizeof(call.number), "%s", number);
+		call_write();
+	}
+	return err;
+}
+
+static const char *call_answer(void)
+{
+	if (!call.id || !call.incoming)
+		return "no incoming call";
+	uint8_t m[] = {0, CALL_ANSWER_REQ, (uint8_t)call.id, 0};
+	return call_request(m, sizeof(m), CALL_ANSWER_RESP);
+}
+
+/* an incoming call not answered yet is rejected (busy), any other one released */
+static const char *call_hangup(void)
+{
+	if (!call.id)
+		return "no call";
+	bool reject = call.incoming && (call.status == 0x02 || call.status == 0x05 || call.status == 0x06);
+	uint8_t m[] = {0, CALL_RELEASE_REQ, (uint8_t)call.id, 1, CALL_CAUSE, 4, CALL_CAUSE_TYPE_CLIENT,
+		       reject ? CALL_CAUSE_BUSY_USER_REQUEST : CALL_CAUSE_RELEASE_BY_USER};
+	return call_request(m, sizeof(m), CALL_RELEASE_RESP);
 }
 
 /* ---------------------------------------------------------------- client, main */
@@ -920,13 +1556,71 @@ static void on_signal(int s)
 	quit = 1;
 }
 
+static int client_call(const char *req)
+{
+	int c = socket(AF_UNIX, SOCK_STREAM, 0);
+	struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = SOCK_F};
+	if (c < 0 || connect(c, (void *)&a, sizeof(a)) < 0) {
+		fprintf(stderr, "e72-phoned is not running (%s)\n", strerror(errno));
+		return 1;
+	}
+	if (write(c, req, strlen(req)) < 0)
+		return 1;
+	shutdown(c, SHUT_WR);
+	char reply[128];
+	ssize_t k = read(c, reply, sizeof(reply) - 1);
+	reply[k > 0 ? k : 0] = 0;
+	fputs(k > 0 ? reply : "error no reply\n", stdout);
+	return strncmp(reply, "ok", 2) != 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 3 && !strcmp(argv[1], "send"))
 		return client_send(argc, argv);
+	if (argc == 3 && !strcmp(argv[1], "dial")) {
+		char req[64];
+		snprintf(req, sizeof(req), "dial %s\n", argv[2]);
+		return client_call(req);
+	}
+	if (argc == 2 && (!strcmp(argv[1], "answer") || !strcmp(argv[1], "hangup")))
+		return client_call(argv[1]);
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "mute")) {
+		char req[32];
+		snprintf(req, sizeof(req), "mute %s\n", argc == 3 ? argv[2] : "");
+		return client_call(req);
+	}
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "speaker")) {
+		char req[32];
+		snprintf(req, sizeof(req), "speaker %s\n", argc == 3 ? argv[2] : "");
+		return client_call(req);
+	}
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "volume")) {
+		char req[32];
+		snprintf(req, sizeof(req), "volume %s\n", argc == 3 ? argv[2] : "");
+		return client_call(req);
+	}
+	if (argc == 4 && !strcmp(argv[1], "ctl")) {
+		char req[48];
+		snprintf(req, sizeof(req), "ctl %s %s\n", argv[2], argv[3]);
+		return client_call(req);
+	}
+	if (argc == 3 && !strcmp(argv[1], "route")) {
+		char req[32];
+		snprintf(req, sizeof(req), "route %s\n", argv[2]);
+		return client_call(req);
+	}
+	if (argc >= 4 && !strcmp(argv[1], "isi")) {
+		char req[256];
+		size_t l = 0;
+		for (int i = 1; i < argc && l + 8 < sizeof(req); i++)
+			l += snprintf(req + l, sizeof(req) - l, "%s%s", i > 1 ? " " : "", argv[i]);
+		return client_call(req);
+	}
 	foreground = argc > 1 && !strcmp(argv[1], "-f");
+	call_volume_load();
 	if (argc > 1 && !foreground) {
-		fprintf(stderr, "usage: e72-phoned [-f] | e72-phoned send <number> [text...]\n");
+		fprintf(stderr, "usage: e72-phoned [-f] | send <number> [text...] | dial <number> | answer | hangup | route <output> | volume [0..9|+|-] | speaker|mute [on|off|toggle]\n");
 		return 2;
 	}
 
@@ -970,6 +1664,7 @@ int main(int argc, char **argv)
 	mkdirs(SMS_DIR "/inbox");
 	mkdirs(SMS_DIR "/sent");
 	mkdirs(SMS_DIR "/parts");
+	audio_state_write();
 	drop_old_parts();
 	update_state();
 	logf_("e72-phoned started, Phonet object %02x", SMS_OBJ);
@@ -977,9 +1672,12 @@ int main(int argc, char **argv)
 	/* the route normally already points at this object (kept from Symbian); a SET from here makes
 	 * sure of it where it does not: SMS_ERR_PP_RESERVED (04) is the expected answer otherwise */
 	uint8_t rq[] = {0, SMS_PP_ROUTING_REQ, 0x01, 1, SMS_GSM_ROUTING, 8, 0x06, 0x06, 0, 0, 0, 0}, r[64];
-	ssize_t k = request(rq, sizeof(rq), SMS_PP_ROUTING_RESP, r, sizeof(r), 3000);
+	ssize_t k = request(PN_SMS, rq, sizeof(rq), SMS_PP_ROUTING_RESP, r, sizeof(r), 3000);
 	logf_("routing: %s %02x", k >= 3 ? "response" : "no response", k >= 3 ? r[2] : 0);
 	bool routed = k >= 3;	/* at boot phonet0 may not be up yet: asked again every minute */
+	call_write();
+	if (routed)
+		call_subscribe();
 
 	int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	if (in >= 0 && inotify_add_watch(in, SMS_DIR "/inbox", IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE) < 0) {
@@ -993,10 +1691,12 @@ int main(int argc, char **argv)
 		if (pr < 0)
 			continue;
 		if (!pr && !routed) {
-			k = request(rq, sizeof(rq), SMS_PP_ROUTING_RESP, r, sizeof(r), 3000);
+			k = request(PN_SMS, rq, sizeof(rq), SMS_PP_ROUTING_RESP, r, sizeof(r), 3000);
 			routed = k >= 3;
-			if (routed)
+			if (routed) {
 				logf_("routing: response %02x", r[2]);
+				call_subscribe();
+			}
 			continue;
 		}
 		if (p[2].revents & POLLIN) {
@@ -1020,6 +1720,7 @@ int main(int argc, char **argv)
 				close(c);
 			}
 		}
+		audio_sync();
 	}
 	logf_("e72-phoned stopped");
 	unlink(SOCK_F);
