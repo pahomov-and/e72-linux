@@ -37,7 +37,8 @@ static int speed = 3;              /* 1..5 (Settings): pointer gain and arrows s
 static const int gain4[6] = {0, 2, 3, 4, 6, 8};      /* pointer: x/4 per count */
 static const int steps[6] = {0, 40, 32, 24, 18, 12};  /* arrows: counts per key */
 static int fracx, fracy;           /* pointer remainders in 1/4 px */
-static int uin = -1;               /* uinput mouse while a full-screen app runs */
+static int uin = -1;               /* uinput mouse for full-screen apps (kept while one is in the background) */
+static bool uin_on;                /* the trackpad goes to it: a full-screen app is in the foreground */
 static int accx, accy;
 static uint32_t last_wake, last_motion;
 static lv_indev_t * ptr;
@@ -175,7 +176,7 @@ static void apply(void) {
 	mode = active >= 0 ? active : desk;
 	/* the shell's own cursor only on the shell's screens; a full-screen app
 	 * gets the uinput mouse and draws its own */
-	cursor_show(mode == OFN_POINTER && uin < 0);
+	cursor_show(mode == OFN_POINTER && !uin_on);
 	accx = accy = 0;
 }
 
@@ -190,7 +191,7 @@ void ofn_set_active(int m) { active = m; apply(); }
 
 /* ---------- uinput mouse for full-screen apps ---------- */
 bool ofn_uinput_open(void) {
-	if(uin >= 0) return true;
+	if(uin >= 0) { uin_on = true; apply(); return true; }   /* the device an app in the background knows */
 	int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 	if(fd < 0) { fprintf(stderr, "ofn: /dev/uinput: no (kernel without INPUT_UINPUT?)\n"); return false; }
 	ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -205,16 +206,26 @@ bool ofn_uinput_open(void) {
 	snprintf(us.name, sizeof(us.name), "E72 optical navi");
 	if(ioctl(fd, UI_DEV_SETUP, &us) || ioctl(fd, UI_DEV_CREATE)) { close(fd); return false; }
 	uin = fd;
+	uin_on = true;
 	usleep(100000);   /* udev/mdev and the app see it before the app starts */
 	apply();
 	return true;
 }
 
 void ofn_uinput_close(void) {
-	if(uin < 0) return;
-	ioctl(uin, UI_DEV_DESTROY);
-	close(uin);
-	uin = -1;
+	uin_on = false;
+	if(uin >= 0) {
+		ioctl(uin, UI_DEV_DESTROY);
+		close(uin);
+		uin = -1;
+	}
+	apply();
+}
+
+/* the app goes to the background: the trackpad back to the shell, the device stays (the app has it open
+ * and would not find a new one) */
+void ofn_uinput_park(void) {
+	uin_on = false;
 	apply();
 }
 
@@ -227,7 +238,7 @@ static void uemit(int type, int code, int val) {
 
 /* the navi centre while a full-screen app has the pointer: the left button */
 void ofn_uinput_button(bool down) {
-	if(uin < 0 || mode != OFN_POINTER) return;
+	if(!uin_on || mode != OFN_POINTER) return;
 	uemit(EV_KEY, BTN_LEFT, down); uemit(EV_SYN, SYN_REPORT, 0);
 }
 
@@ -276,7 +287,7 @@ static void motion(int dx, int dy, void (*key)(uint32_t)) {
 		dx = fracx / 4; dy = fracy / 4;
 		fracx -= dx * 4; fracy -= dy * 4;
 		if(!dx && !dy) return;
-		if(uin >= 0) {
+		if(uin_on) {
 			uemit(EV_REL, REL_X, dx); uemit(EV_REL, REL_Y, dy); uemit(EV_SYN, SYN_REPORT, 0);
 			return;
 		}
@@ -315,7 +326,7 @@ static void ukey(uint32_t code) {   /* arrows mode into a full-screen app */
 }
 
 void ofn_io(void (*key)(uint32_t)) {
-	if(uin >= 0) key = ukey;
+	if(uin_on) key = ukey;
 	if(i2c < 0 || mode == OFN_OFF) return;
 	if(edge && motion_fd >= 0) {   /* clear the edge */
 		char c[4];

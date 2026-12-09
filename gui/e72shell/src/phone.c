@@ -211,8 +211,7 @@ static void cs_create(void) {
 }
 
 static void cs_draw(void) {
-	bool show = phase == P_IN || phase == P_OUT || (phase == P_TALK && !cs_hidden) ||
-	            (phase == P_ENDED && lv_tick_get() - ended_at < 2500);
+	bool show = phone_call_screen();
 	lv_obj_set_hidden(cs, !show);
 	if(!show) return;
 	lv_obj_move_foreground(cs);
@@ -280,11 +279,28 @@ static void read_call(void) {
 static void call_tick(lv_timer_t * t) {
 	(void)t;
 	read_call();
+	term_pause_games(phone_call_screen());
 	if(phase == P_IN && !vib_quiet && lv_tick_get() - vib_at > 1500) {
 		vib_play(true);
 		vib_at = lv_tick_get();
 	}
 	cs_draw();
+}
+
+/* for a full-screen program (task.c), where LVGL's timers do not run: the call state, the ringing vibration */
+void phone_poll(void) { call_tick(NULL); }
+
+/* the call screen is wanted now: ringing, dialing, talking (not hidden), or just ended */
+bool phone_call_screen(void) {
+	return phase == P_IN || phase == P_OUT || (phase == P_TALK && !cs_hidden) ||
+	       (phase == P_ENDED && lv_tick_get() - ended_at < 2500);
+}
+
+/* a short buzz (a new SMS during a full-screen program) */
+void phone_vibrate(int ms) {
+	char req[32], r[64];
+	snprintf(req, sizeof(req), "vibra %d\n", ms);
+	phoned(req, r, sizeof(r), 500);
 }
 
 static void call_menu_cb(int i) {

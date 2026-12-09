@@ -39,6 +39,7 @@ typedef struct {
 	int fd;
 	pid_t pid;
 	bool dead, is_app;
+	bool game;            /* from the Games folder: stopped while the call screen is up */
 	char title[32];
 	sbline_t * sb;
 	int sb_head, sb_n;    /* ring: oldest at sb_head */
@@ -261,7 +262,7 @@ static void switch_to(int i) {
 static void close_tab(int i) {
 	tab_t * t = &tabs[i];
 	if(t->fd >= 0) close(t->fd);
-	if(t->pid > 0 && !t->dead) { kill(-t->pid, SIGHUP); waitpid(t->pid, NULL, WNOHANG); }
+	if(t->pid > 0 && !t->dead) { kill(-t->pid, SIGHUP); kill(-t->pid, SIGCONT); waitpid(t->pid, NULL, WNOHANG); }
 	vterm_free(t->vt);
 	free(t->sb);
 	memmove(&tabs[i], &tabs[i + 1], (size_t)(ntabs - i - 1) * sizeof(tab_t));
@@ -330,6 +331,27 @@ void term_open(void) {
 }
 
 int term_count(void) { return ntabs; }
+
+/* the tab term_new() just made runs a game (main.c: a shortcut in the Games folder) */
+void term_mark_game(void) { if(ntabs) tabs[ntabs - 1].game = true; }
+
+/* a call: games in tabs stop (a terminal game keeps running otherwise: Snake ends itself while the player
+ * talks), and go on after it */
+void term_pause_games(bool on) {
+	static bool paused;
+	if(on == paused) return;
+	paused = on;
+	for(int i = 0; i < ntabs; i++)
+		if(tabs[i].game && tabs[i].pid > 0 && !tabs[i].dead) kill(-tabs[i].pid, on ? SIGSTOP : SIGCONT);
+}
+int term_current(void) { return cur; }
+const char * term_title(int i) { return i >= 0 && i < ntabs ? tabs[i].title : ""; }
+/* the switcher (task.c): this tab on the screen */
+void term_open_tab(int i) {
+	if(i < 0 || i >= ntabs) return;
+	shell_show(APP_TERM);
+	switch_to(i);
+}
 
 /* ---------- io ---------- */
 int term_pollfds(struct pollfd * p, int max) {

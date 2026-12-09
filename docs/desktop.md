@@ -64,12 +64,26 @@ keyboard only. Measured: LVGL uses ~10 % CPU and 2.2 MB RAM (see `docs/gui-lvgl-
 ## Architecture
 
 - **e72shell** — a single process: status bar, home screen, built-in applications (terminal, Wi-Fi, later
-  settings/files). Built-in ones switch instantly (Alt+Tab), terminal sessions live in the background.
+  settings/files). Built-in ones switch instantly, terminal sessions live in the background.
 - **External programs:**
   - `Terminal=true` (htop, mc, nano, python…) — open as a **new terminal tab**, the status bar stays.
-  - Graphical (our own LVGL/fb programs) — the shell stops drawing, releases `/dev/fb0` and the keyboard
-    (`EVIOCGRAB`), does `fork/exec` and waits. After exit it restores everything. One full-screen program
-    at a time, as on a phone.
+  - Graphical (games, DOSBox, ScummVM, the browser) — the shell stops drawing, does `fork/exec` and waits;
+    the program draws into `/dev/fb0` and reads the same keypad (no grab), the shell only watches for its
+    own keys. After exit it restores everything (`src/task.c`).
+  - **A call over a full-screen program:** the program is stopped (SIGSTOP to its process group), its
+    picture is kept, the shell takes the keypad (`EVIOCGRAB`, so the program does not get the call's keys)
+    and shows the call screen with the vibration. When the call screen goes (Esc in a call hides it, or
+    2.5 s after the end) the picture comes back and the program goes on (SIGCONT). The Call key brings a
+    hidden call screen back.
+  - **A new SMS in a full-screen program:** a short vibration and the lights; the toast comes after it.
+  - **Background:** a one-touch key puts the full-screen program into the background — stopped, its
+    picture kept (300 KB). Starting the same shortcut again brings it back. At most
+    3 at once (a fourth one-touch press only buzzes); a stopped program costs memory only, the swap can
+    take it. Closing: bring it back and hold the red key.
+  - **Switching (one-touch key on the shell's screens):** the places to go are the programs in the
+    background, the terminal tabs (terminal games like Worm are tabs too; not the tab shown) and Home (not
+    from Home). One place — straight there (home ↔ terminal, as before); more — a list: arrows + Enter, or
+    the letter on the right.
 - Start at boot: instead of getty on tty1 (via `inittab`); the `gui` command on the console for manual start.
   Emergency exit: Ctrl+Alt+Backspace → plain console.
 - Build: in docker, as now; dynamic linking against musl from the rootfs (Alpine armhf sysroot), so as to
@@ -274,8 +288,7 @@ path (audio server control `14` with the values Symbian uses in a call) and writ
 - Call volume: levels 0–9 (firmware gain −44 … −4 dB), stored in `/etc/e72-call.conf` (`VOLUME=`, default 7).
 - Outgoing calls: the SIM card checks every call (SIM toolkit call control), e72-phoned answers "allowed";
   a number with `+` is sent as international.
-- Limits: the call screen does not show over full-screen programs (games, browser); no ringtone yet (vibration
-  only), no DTMF during a call, no USSD.
+- Limits: no ringtone yet (vibration only), no DTMF during a call, no USSD.
 
 ## Browser (done, `browser/`)
 
@@ -345,7 +358,8 @@ to be running: 3G boot, `/run/e72-mobile/e72rt.pid` exists, `state` ≠ `stopped
 - Kernel: the `rapuyama-cpufreq` driver (e72-kernel `drivers/cpufreq/rapuyama-cpufreq.c`, node
   `nokia,rapuyama-cpufreq` in `e72.dts`) — 192 / 450 / 597 MHz, the Symbian sequence (`power_resources`).
   At boot the frequency is not changed (the default governor is `userspace`), Symbian's choice stays.
-- Modes: **keep** (as it was when e72shell started), **auto** (`ondemand`), **low** 192, **mid** 450, **high** 597.
+- Modes: **keep** (leave the frequency alone; after a program with its own mode, what was there just before
+  it), **auto** (`ondemand`), **low** 192, **mid** 450, **high** 597.
 - Settings → **CPU speed** `< Symbian's | auto | low | mid | high >` — the mode for the desktop and for programs without their own
   key; saved in `/etc/e72-cpu.conf` (`MODE=…`), shared with the utility.
 - Shortcut: `X-E72-CPU=low|mid|high|auto|keep` — while the program runs (full-screen) or while its
@@ -505,7 +519,7 @@ shell loops with forks. One-off shell commands (`wifi`, `bat`, `vib`) are accept
 | Key | Everywhere |
 |---|---|
 | **red, hold 0.7 s** | **close the current application** (terminal tab — SIGHUP to the group; full-screen program — SIGTERM, after 2 s SIGKILL; built-in — back home). Short press — Delete, as before |
-| one-touch | home ↔ terminal (applications keep running) |
+| one-touch | in a full-screen program — to the background; on the shell's screens — to the only other place (home ↔ terminal) or the list of terminal tabs, programs in the background and Home |
 | Menu | menu of the current application |
 | Esc (left soft key) | back / cancel in shell windows (in the terminal it goes to the program) |
 

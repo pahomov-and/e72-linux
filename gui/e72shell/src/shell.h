@@ -49,6 +49,7 @@ void kbd_close(void);
 bool kbd_poll(kev_t * ev);       /* non-blocking */
 int kbd_fd(void);
 void kbd_clear_sticky(void);    /* drop pending one-shot modifiers */
+bool kbd_any_held(void);         /* a key of the keypad is down now (EVIOCGKEY) */
 void kbd_tty_restore(void);      /* text mode + the old kbd mode, at exit */
 
 /* ---- apps (apps.c): .desktop shortcuts ---- */
@@ -100,6 +101,11 @@ void term_open(void);            /* show the terminal; a first tab if there is n
 void term_key(const kev_t * ev);
 void term_show(bool on);
 int term_count(void);
+void term_mark_game(void);       /* the tab just made runs a game: stopped during a call */
+void term_pause_games(bool on);  /* the call screen is up: stop / continue the games in tabs */
+int term_current(void);          /* the shown (or last shown) tab */
+const char * term_title(int i);
+void term_open_tab(int i);
 int term_pollfds(struct pollfd * p, int max);
 void term_io(void);              /* read every pty, render the visible tab */
 
@@ -132,7 +138,8 @@ void ofn_set_active(int m);
 int ofn_speed(void);                 /* 1..5 */
 void ofn_set_speed(int s);          /* the running app's mode, -1 = desktop's */
 bool ofn_uinput_open(void);          /* virtual mouse for a full-screen app */
-void ofn_uinput_close(void);
+void ofn_uinput_close(void);          /* destroys it */
+void ofn_uinput_park(void);           /* keeps it for an app in the background, the trackpad to the shell */
 void ofn_uinput_button(bool down);
 
 /* ---- sound test (sound.c): the modem DSP tone generator ---- */
@@ -170,6 +177,15 @@ bool phone_call_hidden(void);
 int phone_missed(void);                  /* missed calls not seen yet */
 void phone_open_log(void);
 const char * phone_name(const char * number);   /* the contact's name, NULL */
+bool phone_call_screen(void);            /* the call screen is wanted now (ringing, dialing, talking, ended) */
+void phone_poll(void);                   /* the call state without LVGL's timers (a full-screen program) */
+void phone_vibrate(int ms);              /* a short buzz through e72-phoned */
+
+/* ---- full-screen programs (task.c): a call over them, the background, the switcher ---- */
+void task_run(const app_t * a);          /* run it (or bring it back from the background) until it leaves */
+bool task_switcher(int app);             /* one-touch key on a shell screen (APP_*): go / the list; false = nowhere to go */
+void task_reap(void);                    /* drop programs in the background that died */
+void task_end_all(void);                 /* the shell quits */
 char kbd_letter(int raw);      /* kbd.c: the letter on a key, 0 = not a letter key */
 char kbd_fn_char(int raw);     /* kbd.c: its Fn character */
 
@@ -197,6 +213,7 @@ void shell_toast(const char * fmt, ...);
 void shell_wake_lights(void);
 void shell_launch(const app_t * a);
 void shell_quit(void);
+bool shell_quitting(void);
 extern lv_obj_t * g_body;   /* area between the bars */
 
 /* colours */

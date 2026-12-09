@@ -242,6 +242,14 @@ bool kbd_poll(kev_t * ev) {
 
 void kbd_clear_sticky(void) { sticky = 0; }
 
+bool kbd_any_held(void) {
+	uint8_t k[KEY_MAX / 8 + 1];
+	memset(k, 0, sizeof(k));
+	if(fd < 0 || ioctl(fd, EVIOCGKEY(sizeof(k)), k) < 0) return false;
+	for(size_t i = 0; i < sizeof(k); i++) if(k[i]) return true;
+	return false;
+}
+
 /* `e72shell --reset-tty`: the console back after a killed shell (text mode, keys) */
 int kbd_reset_tty(void) {
 	int t = open("/dev/tty1", O_RDWR | O_CLOEXEC);

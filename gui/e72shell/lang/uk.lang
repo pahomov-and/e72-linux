@@ -352,3 +352,6 @@
 "Yes, clear the log" = "Так, очистити журнал"
 "Edit" = "Змінити"
 "Delete" = "Видалити"
+
+# ---- full-screen programs (task.c): the background, the switcher
+"%s: in the background" = "%s: у фоні"
