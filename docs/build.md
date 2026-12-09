@@ -2,7 +2,7 @@
 
 # Building Linux for the Nokia E72 in Docker
 
-One command on the host builds all artifacts inside a container:
+Everything is built inside a container, started from the host by `build.sh` with a target:
 
 ```sh
 ./build.sh            # everything: Image, e72.dtb, linuxe72/e72logs/e72dump.sis → ../var/out/
@@ -12,9 +12,14 @@ Commands:
 
 | Command | What it does |
 |---------|-----------|
-| `./build.sh` / `./build.sh all` | everything: `.sis` + rootfs + kernel → `out/` |
+| `./build.sh` / `./build.sh all` | `.sis` + initramfs + kernel + SD card rootfs → `out/` |
 | `./build.sh sis` | Symbian apps only |
-| `./build.sh kernel` | kernel + dtb only (together with rootfs) |
+| `./build.sh kernel` | kernel + dtb only (together with the initramfs) |
+| `./build.sh cell` | the kernel with the modem stack (`e72_cell_defconfig`), e72rt, modules, scripts → `out/cell/` |
+| `./build.sh gui` | the e72shell desktop and the C utilities → `out/gui/` |
+| `./build.sh sdl` | SDL2 on the framebuffer, DOSBox, ScummVM → `out/gui/sdl`, `out/gui/games` |
+| `./build.sh rootfs-sd` | the kernel, the desktop, SDL and the SD card rootfs → `out/rootfs/e72-rootfs.tar.gz` |
+| `./build.sh browser` | NetSurf (its own Alpine container) → `out/gui/browser/` |
 | `./build.sh status` | what has been downloaded and what has been built |
 | `./build.sh shell` | bash inside the container (debugging) |
 | `./build.sh gui-bench` | LVGL benchmark → `out/gui/lvgl-bench-{16,32}` |

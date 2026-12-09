@@ -2,7 +2,7 @@
 
 # Збирання Linux для Nokia E72 у Docker
 
-Одна команда на хості збирає всі артефакти всередині контейнера:
+Усе збирається всередині контейнера; з хоста його запускає `build.sh` із ціллю:
 
 ```sh
 ./build.sh            # усе: Image, e72.dtb, linuxe72/e72logs/e72dump.sis → ../var/out/
@@ -12,9 +12,14 @@
 
 | Команда | Що робить |
 |---------|-----------|
-| `./build.sh` / `./build.sh all` | усе: `.sis` + rootfs + ядро → `out/` |
+| `./build.sh` / `./build.sh all` | `.sis` + initramfs + ядро + rootfs для SD-карти → `out/` |
 | `./build.sh sis` | лише застосунки Symbian |
-| `./build.sh kernel` | лише ядро + dtb (разом із rootfs) |
+| `./build.sh kernel` | лише ядро + dtb (разом з initramfs) |
+| `./build.sh cell` | ядро зі стеком модема (`e72_cell_defconfig`), e72rt, модулі, скрипти → `out/cell/` |
+| `./build.sh gui` | робочий стіл e72shell і утиліти на C → `out/gui/` |
+| `./build.sh sdl` | SDL2 на фреймбуфері, DOSBox, ScummVM → `out/gui/sdl`, `out/gui/games` |
+| `./build.sh rootfs-sd` | ядро, робочий стіл, SDL і rootfs для SD-карти → `out/rootfs/e72-rootfs.tar.gz` |
+| `./build.sh browser` | NetSurf (власний контейнер на Alpine) → `out/gui/browser/` |
 | `./build.sh status` | що завантажено і що зібрано |
 | `./build.sh shell` | bash усередині контейнера (налагодження) |
 | `./build.sh gui-bench` | вимірювання LVGL → `out/gui/lvgl-bench-{16,32}` |

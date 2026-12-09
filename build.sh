@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: MIT
 # Builds all Linux artifacts for the Nokia E72 in a docker container: one run from the host.
 #
-#   ./build.sh            everything: .sis + rootfs + kernel -> $E72_VAR/out/
+#   ./build.sh            .sis + initramfs + kernel + SD card rootfs -> $E72_VAR/out/
 #   ./build.sh sis        only the Symbian apps (linuxe72/e72logs/e72dump.sis)
 #   ./build.sh kernel     only the kernel + dtb (with the initramfs)
 #   ./build.sh rootfs-sd  rootfs for the SD card -> out/rootfs/e72-rootfs.tar.gz (writing: rootfs/mksd.sh)
+#   ./build.sh cell       the kernel with the modem stack, e72rt, modules -> out/cell/
 #   ./build.sh gui        the e72shell desktop -> out/gui/e72shell + apps/
+#   ./build.sh sdl        SDL2 on the framebuffer, DOSBox, ScummVM -> out/gui/sdl, out/gui/games
 #   ./build.sh gui-bench  LVGL benchmark (gui/lvgl-bench) -> out/gui/
 #   ./build.sh browser    NetSurf (browser/: its own Alpine container) -> out/gui/browser/
 #   ./build.sh shell      bash inside the container (for debugging)

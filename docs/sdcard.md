@@ -130,8 +130,8 @@ the file is missing), so no RAM dump and no PC step is needed:
 | `e72-audio-none-<vtable>` | written instead of `e72-audio` when the search finds nothing, so the 128 MB scan does not run on every start; `dsppcm` then uses its built-in values | the name carries the driver vtable the loader looks for (`802dff50`), so a loader built for another firmware scans again; delete the file to force a new scan |
 | `e72-time` | Symbian's clock | written last, right before the handoff |
 
-`E:\boot.log` shows each step (`wlan:`, `audio:`, `radio:`). The WLAN and audio searches have been checked
-against a RAM dump of this firmware, not yet on a phone run.
+`E:\boot.log` shows each step (`wlan:`, `audio:`, `radio:`). Checked on the phone (2026-12-07, a new card):
+Wi-Fi came up on the firmware the loader took from the ROM, and the audio buffers were found.
 
 ## After writing a new card (checked 2026-12-07)
 

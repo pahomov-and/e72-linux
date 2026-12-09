@@ -8,14 +8,18 @@ Symbian as an app — nothing is written to the phone's flash. Built on
 [fluffleswaffles/rapuyama-linux](https://github.com/fluffleswaffles/rapuyama-linux).
 
 This repository adds:
-- **one-command Docker build** of everything (both kernels + initramfs, the Symbian loader `.sis`,
-  the desktop, the SD card rootfs);
+- a **Docker build** of everything: `./build.sh` makes the Symbian loader `.sis`, the kernel with its
+  initramfs and the SD card rootfs; separate targets build the kernel with the modem stack (`cell`),
+  the desktop (`gui`), SDL (`sdl`) and the browser (`browser`);
 - an **Alpine armhf rootfs on the SD card**;
 - **e72shell**, an LVGL desktop made for the 320×240 screen and the QWERTY keyboard;
 - the **mobile network under Linux**: the phone's own modem firmware runs in a userspace runtime
   (e72rt), with GPRS data, a flight recorder and replay on the PC;
+- **calls and SMS** through the same firmware (`e72-phoned`), with the Phone and Messages apps;
 - **sound** through the modem DSP, with an ALSA bridge;
-- **Wi-Fi firmware extraction that works on fw 091.003** (`tools/e72-wlan-extract.py`).
+- **Wi-Fi without a PC step**: the loader takes the wl1251 firmware and calibration out of the phone's
+  own ROM and the MAC from the modem, onto the card (`tools/e72-wlan-extract.py` does the same from a
+  RAM dump on fw 091.003).
 
 The kernel is [pahomov-and/e72-kernel](https://github.com/pahomov-and/e72-kernel) (a fork of
 fluffleswaffles/linux), the Symbian loader, the initramfs and the modem runtime are
@@ -36,7 +40,8 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, calls and SMS daemon, a snapshot of the peripheral set-up) |
 | `audio/` | sound through the modem DSP: `dsppcm` (the DSP's PCM ring), `e72pcm` (test tone), `e72-audiod` (ALSA bridge); GPL-2.0 |
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
-| `tools/` | host tools (USB serial shell, Wi-Fi extraction, recorder analysis in `tools/rec/`) |
+| `browser/` | NetSurf for the framebuffer (its own Alpine build container) |
+| `tools/` | host tools (USB serial shell, file push, screenshots, ssh through one network interface, Wi-Fi extraction from a RAM dump, recorder analysis in `tools/rec/`) |
 | `device/` | small static tools that run on the phone |
 | `docs/` | documentation (English and Ukrainian) |
 
@@ -48,6 +53,9 @@ Nothing vendor-owned is in this repository. Downloads, build trees and results g
 
 ```sh
 ./build.sh            # → ../var/out/: Image, e72.dtb, linuxe72.sis, e72logs.sis, e72dump.sis
+./build.sh cell       # the kernel with the modem stack, e72rt, modules → ../var/out/cell/
+./build.sh rootfs-sd  # the desktop, SDL and the SD card rootfs → ../var/out/rootfs/
+./build.sh browser    # NetSurf → ../var/out/gui/browser/
 ```
 
 Then see `docs/build.md`. Do not redistribute the built `.sis` (upstream code without a licence)
@@ -71,7 +79,7 @@ or an `Image` with Wi-Fi firmware built in.
 | Calls: incoming and outgoing, voice both ways, loudspeaker, volume, mute; Phone app with contacts and call log | ✅ no ringtone yet (vibration), no DTMF, no USSD |
 | SMS: sending and receiving, Messages app, unread count in the status bar | ✅ |
 | Modem DSP fault | 🔶 the frequent one (0x12) is fixed; a rare one in idle (0x23, twice, at 597 MHz) is under investigation |
-| Sound: loudspeaker through the modem DSP, ALSA | 🔶 plays, with dropouts; no headphones yet |
+| Sound: loudspeaker through the modem DSP, ALSA | 🔶 plays; no headphones yet |
 | Battery: level, USB charging, charge limit | ✅ |
 | CPU frequency 192 / 450 / 597 MHz at run time, per shortcut | ✅ |
 | Sensors: accelerometer, compass, ambient light | ✅ values readable (IIO); not used by apps yet |
