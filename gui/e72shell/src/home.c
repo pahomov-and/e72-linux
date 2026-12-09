@@ -242,6 +242,21 @@ static void restart_into_linux(void) {
 	if(system("reboot")) {}
 }
 
+/* reboot and stay in Symbian (e.g. for a RAM dump there): with E:\linux\autoboot the loader would boot
+ * Linux again, E:\linux\symbian-once makes it stay in Symbian for this one boot (it deletes the file) */
+#define SYMBIAN_ONCE "/card/linux/symbian-once"
+static void reboot_into_symbian(void) {
+	FILE * f = fopen(SYMBIAN_ONCE, "w");
+	if(!f || fclose(f)) {
+		shell_toast("%s: %s", SYMBIAN_ONCE, strerror(errno));
+		return;
+	}
+	shell_toast("rebooting...");
+	lv_refr_now(NULL);
+	sync();
+	if(system("reboot")) {}
+}
+
 static void on_menu(int i);
 static void open_menu(void) {
 	static char v[48];
@@ -258,7 +273,7 @@ static void on_menu(int i) {
 	case 2: home_reload(); shell_toast("%d shortcuts", napps); break;
 	case 3: shell_quit(); break;
 	case 4: restart_into_linux(); break;
-	case 5: shell_toast("rebooting..."); lv_refr_now(NULL); sync(); if(system("reboot")) {} break;
+	case 5: reboot_into_symbian(); break;
 	}
 }
 
