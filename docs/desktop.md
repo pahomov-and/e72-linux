@@ -487,8 +487,9 @@ Network section (←/→ or Enter switches immediately):
     a minute or longer before that. No context within 180 s — restart.
   - APN change or off — `e5gprs` tears down the context (SIGTERM → deactivate).
   - Files: `/run/e72-gprsd.state` (`off | no-modem | no-network | connecting | on <if> | retry <s> | sim-lost | radio-off`;
-    `sim-lost`: the firmware lost the SIM until a reboot, no new attempts — the 2G/3G mark turns orange, Settings says
-    "SIM lost: reboot"),
+    `sim-lost`: the firmware lost the SIM until a reboot (e72rt's `sim-stalled`: an RX FIFO overflow, or a card that
+    stopped answering), no new attempts — the 2G/3G mark turns orange, Settings says "SIM lost: reboot", and the desktop
+    asks once with a buzz: "SIM lost: restart now" (back in Linux in about a minute) or later),
     `/run/e72-gprsd.log` (`e5gprs` output, private: it contains the address from the network), `/run/e72-gprsd.pid`.
   - The policy is the same as the upstream E5 `mobile` script (metric 600, DNS only without Wi-Fi), but in C.
 - Testing on a PC: build with `-DETC=... -DVAR_RUN=... -DE5GPRS_CARD=...` and a fake `e5gprs` in

@@ -230,7 +230,7 @@ void home_create(lv_obj_t * parent) {
  * E:\linux\autoboot-once is there (it deletes the file first, so a Linux that fails stays in Symbian).
  * About 2 minutes; also brings back a modem whose DSP has stopped */
 #define AUTOBOOT_ONCE "/card/linux/autoboot-once"
-static void restart_into_linux(void) {
+void shell_restart_into_linux(void) {
 	FILE * f = fopen(AUTOBOOT_ONCE, "w");
 	if(!f || fprintf(f, "40\n") < 0 || fclose(f)) {
 		shell_toast("%s: %s", AUTOBOOT_ONCE, strerror(errno));
@@ -272,7 +272,7 @@ static void on_menu(int i) {
 	case 1: term_open(); break;
 	case 2: home_reload(); shell_toast("%d shortcuts", napps); break;
 	case 3: shell_quit(); break;
-	case 4: restart_into_linux(); break;
+	case 4: shell_restart_into_linux(); break;
 	case 5: reboot_into_symbian(); break;
 	}
 }

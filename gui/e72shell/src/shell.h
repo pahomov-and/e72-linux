@@ -213,6 +213,7 @@ void shell_toast(const char * fmt, ...);
 void shell_wake_lights(void);
 void shell_launch(const app_t * a);
 void shell_quit(void);
+void shell_restart_into_linux(void);   /* home.c: autoboot-once + reboot, back in Linux */
 bool shell_quitting(void);
 extern lv_obj_t * g_body;   /* area between the bars */
 

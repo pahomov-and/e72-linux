@@ -54,11 +54,26 @@ static int wifi_state(int * dbm) {
 	return ip ? 2 : 1;
 }
 
+/* the modem's SIM link is lost until a restart (e72rt's sim-stalled: a FIFO overflow, or the card that
+ * stopped answering): ask once, with a buzz and the lights, whether to restart into Linux now */
+static void sim_lost_pick(int i) { if(i == 0) shell_restart_into_linux(); }
+static void sim_lost_ask(void) {
+	static bool asked;
+	if(asked || cell_data() != -1 || phone_in_call() || menu_active()) return;
+	asked = true;
+	shell_wake_lights();
+	phone_vibrate(300);
+	/* the menu says it all: a toast would sit under it */
+	static const char * m[] = {"SIM lost: &restart now", "&Later (Menu: Restart into Linux)"};
+	menu_open(m, 2, sim_lost_pick);
+}
+
 static void update_slow(lv_timer_t * t) {
 	(void)t;
 	/* battery: every second (update_battery), so a plugged cable shows at once */
 	/* cellular (only while the modem runtime exists): 4 bars by signal %, 2G/3G or x */
 	int sig = 0, gen = 0, c = cell_poll(&sig, &gen);
+	sim_lost_ask();
 	lv_obj_set_hidden(cell_box, c < 0);
 	if(c >= 0) {
 		int b = c < 1 ? 0 : sig > 75 ? 4 : sig > 50 ? 3 : sig > 25 ? 2 : sig > 0 ? 1 : 0;

@@ -355,3 +355,7 @@
 
 # ---- full-screen programs (task.c): the background, the switcher
 "%s: in the background" = "%s: у фоні"
+
+# ---- the SIM link lost (status.c)
+"SIM lost: restart now" = "SIM втрачено: перезапустити"
+"Later (Menu: Restart into Linux)" = "Пізніше (Меню: Перезапустити в Linux)"
