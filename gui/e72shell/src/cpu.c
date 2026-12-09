@@ -2,7 +2,8 @@
 /* CPU frequency: the desktop's mode (Settings, /etc/e72-cpu.conf, the same file as the e72-cpu utility)
  * and the per-program one (X-E72-CPU in a shortcut), through the kernel's cpufreq sysfs (driver
  * rapuyama-cpufreq: 192 / 450 / 597 MHz). Without the driver everything here does nothing.
- *   keep  the frequency and governor e72shell found at start (Symbian's choice at boot)
+ *   keep  leave the frequency alone: a program's mode ends with the governor and frequency that were
+ *         there just before it (another tool, e72-cpu, may have set them after e72shell started)
  *   auto  the ondemand governor
  *   low / mid / high  192 / 450 / 597 MHz with the userspace governor
  * A program's mode holds while it runs (full screen) or while its terminal tab is shown; then the
@@ -18,7 +19,7 @@
 static const char * const names[] = {"keep", "auto", "low", "mid", "high"};
 static const char * const khz[] = {NULL, NULL, "192000", "449800", "597300"};
 static int desktop = CPU_KEEP, active = -2;
-static char boot_gov[32], boot_khz[16];
+static char boot_gov[32], boot_khz[16];   /* what "keep" goes back to */
 static bool present;
 
 static bool rd(const char * name, char * buf, size_t n) {
@@ -59,6 +60,14 @@ static void apply(int m) {
 void cpu_set_active(int m) {
 	if(m < 0) m = desktop;
 	if(m == active) return;
+	/* leaving "keep" for a program's mode: what is there now is what "keep" goes back to */
+	if(active == CPU_KEEP && present) {
+		char g[32], k[16];
+		if(rd(SYS "scaling_governor", g, sizeof(g)) && rd(SYS "scaling_cur_freq", k, sizeof(k))) {
+			snprintf(boot_gov, sizeof(boot_gov), "%s", g);
+			snprintf(boot_khz, sizeof(boot_khz), "%s", k);
+		}
+	}
 	active = m;
 	apply(m);
 }
