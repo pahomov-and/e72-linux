@@ -690,8 +690,79 @@ static void atk_call_control(const uint8_t *m, const struct sockaddr_pn *from)
 		logf_("call control: allowed");
 }
 
+/* ---------------------------------------------------------------- vibra */
+
+/* The vibra motor is driven by the DSP, not by the PMIC directly: the modem firmware (acc_vibra.c) sends the
+ * DSP (resource f3) message 24 with sub-block 000e {0, on, level hi, lo}; the DSP answers 25. The level for a
+ * strength 1..100 as the firmware computes it: (s / 200 + 0.75) * 32767 * 8 / 17 (100 = 0x4b4a). The motor is
+ * switched off by the main loop after the requested time, at the latest after VIBRA_MAX_MS. */
+#define PN_DSP 0xf3
+#define DSP_VIBRA_REQ 0x24
+#define DSP_VIBRA_RESP 0x25
+#define VIBRA_MAX_MS 5000
+static long long vibra_off_at;	/* monotonic ms, 0 = off */
+
+static long long mono_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void vibra_send(int strength)
+{
+	unsigned level = 0;
+	if (strength > 0) {
+		if (strength > 100)
+			strength = 100;
+		level = (unsigned)((strength + 150) * 32767 / 200) * 8 / 17;
+	}
+	uint8_t m[] = {0, DSP_VIBRA_REQ, 0, 1, 0, 0x0e, 0, 8, 0, strength > 0, (uint8_t)(level >> 8), (uint8_t)level};
+	if (pn_send(PN_DSP, m, sizeof(m)))
+		logf_("vibra: send failed");
+}
+
+/* "vibra <ms> [strength 1..100]", 0 ms = off */
+static const char *vibra_set(const char *arg)
+{
+	char *e;
+	long ms = strtol(arg, &e, 10);
+	long strength = strtol(e, &e, 10);
+	if (ms < 0)
+		return "bad time";
+	if (ms > VIBRA_MAX_MS)
+		ms = VIBRA_MAX_MS;
+	if (strength <= 0 || strength > 100)
+		strength = 100;
+	if (!ms) {
+		if (vibra_off_at)
+			vibra_send(0);
+		vibra_off_at = 0;
+		return "ok";
+	}
+	vibra_send((int)strength);
+	vibra_off_at = mono_ms() + ms;
+	return "ok";
+}
+
+/* the main loop: switch off when due; the poll timeout until then */
+static int vibra_tick(int timeout)
+{
+	if (!vibra_off_at)
+		return timeout;
+	long long left = vibra_off_at - mono_ms();
+	if (left <= 0) {
+		vibra_send(0);
+		vibra_off_at = 0;
+		return timeout;
+	}
+	return left < timeout ? (int)left : timeout;
+}
+
 static void handle_isi(const uint8_t *m, ssize_t n, const struct sockaddr_pn *from)
 {
+	if (from->spn_resource == PN_DSP && n >= 2 && m[1] == DSP_VIBRA_RESP)
+		return;
 	if (from->spn_resource == PN_ATK && n >= 2 && m[1] == ATK_SMS_CONTROL_REQ) {
 		atk_sms_control(m, from);
 		return;
@@ -919,6 +990,9 @@ static void control(int c)
 		snprintf(reply, sizeof(reply), r[0] == 'o' ? "ok %s\n" : "error %s\n", r);
 	} else if (!strncmp(req, "volume", 6)) {
 		snprintf(reply, sizeof(reply), "ok %d\n", call_volume_set(req + (req[6] == ' ' ? 7 : 6)));
+	} else if (!strncmp(req, "vibra ", 6)) {
+		const char *r = vibra_set(req + 6);
+		snprintf(reply, sizeof(reply), r[0] == 'o' ? "ok\n" : "error %s\n", r);
 	} else if (!strncmp(req, "ctl ", 4)) {
 		char *e;
 		audio_extra_id = (int)strtol(req + 4, &e, 0);
@@ -1600,6 +1674,11 @@ int main(int argc, char **argv)
 		snprintf(req, sizeof(req), "volume %s\n", argc == 3 ? argv[2] : "");
 		return client_call(req);
 	}
+	if ((argc == 3 || argc == 4) && !strcmp(argv[1], "vibra")) {
+		char req[48];
+		snprintf(req, sizeof(req), "vibra %s %s\n", argv[2], argc == 4 ? argv[3] : "");
+		return client_call(req);
+	}
 	if (argc == 4 && !strcmp(argv[1], "ctl")) {
 		char req[48];
 		snprintf(req, sizeof(req), "ctl %s %s\n", argv[2], argv[3]);
@@ -1620,7 +1699,7 @@ int main(int argc, char **argv)
 	foreground = argc > 1 && !strcmp(argv[1], "-f");
 	call_volume_load();
 	if (argc > 1 && !foreground) {
-		fprintf(stderr, "usage: e72-phoned [-f] | send <number> [text...] | dial <number> | answer | hangup | route <output> | volume [0..9|+|-] | speaker|mute [on|off|toggle]\n");
+		fprintf(stderr, "usage: e72-phoned [-f] | send <number> [text...] | dial <number> | answer | hangup | route <output> | volume [0..9|+|-] | speaker|mute [on|off|toggle] | vibra <ms> [1..100]\n");
 		return 2;
 	}
 
@@ -1687,7 +1766,8 @@ int main(int argc, char **argv)
 	while (!quit) {
 		struct pollfd p[3] = {{.fd = pn, .events = POLLIN}, {.fd = ctl, .events = POLLIN},
 				      {.fd = in, .events = POLLIN}};
-		int pr = poll(p, 3, 60000);
+		int pr = poll(p, 3, vibra_tick(60000));
+		vibra_tick(0);
 		if (pr < 0)
 			continue;
 		if (!pr && !routed) {
@@ -1722,6 +1802,8 @@ int main(int argc, char **argv)
 		}
 		audio_sync();
 	}
+	if (vibra_off_at)
+		vibra_send(0);
 	logf_("e72-phoned stopped");
 	unlink(SOCK_F);
 	unlink(PID_F);

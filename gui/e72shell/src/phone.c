@@ -142,43 +142,11 @@ const char * phone_name(const char * number) {
 	return NULL;
 }
 
-/* ---------- vibration (rapuyama-e72-vibra: force feedback, FF_RUMBLE) ---------- */
-
-static int vib_fd = -1, vib_id = -1;
-
-static void vib_open(void) {
-	if(vib_fd >= 0) return;
-	for(int i = 0; i < 16 && vib_fd < 0; i++) {
-		char p[64], name[64] = "";
-		snprintf(p, sizeof(p), "/sys/class/input/event%d/device/name", i);
-		FILE * f = fopen(p, "r");
-		if(!f) continue;
-		if(!fgets(name, sizeof(name), f)) name[0] = 0;
-		fclose(f);
-		if(!strstr(name, "vibra")) continue;
-		snprintf(p, sizeof(p), "/dev/input/event%d", i);
-		vib_fd = open(p, O_RDWR | O_CLOEXEC);
-	}
-	if(vib_fd < 0) return;
-	struct ff_effect e;
-	memset(&e, 0, sizeof(e));
-	e.type = FF_RUMBLE;
-	e.id = -1;
-	e.u.rumble.strong_magnitude = 0xc000;
-	e.replay.length = 600;
-	if(ioctl(vib_fd, EVIOCSFF, &e) < 0) { close(vib_fd); vib_fd = -1; return; }
-	vib_id = e.id;
-}
+/* ---------- vibration: e72-phoned "vibra <ms>" (the modem DSP drives the motor) ---------- */
 
 static void vib_play(bool on) {
-	if(on) vib_open();
-	if(vib_fd < 0 || vib_id < 0) return;
-	struct input_event ev;
-	memset(&ev, 0, sizeof(ev));
-	ev.type = EV_FF;
-	ev.code = (uint16_t)vib_id;
-	ev.value = on;
-	if(write(vib_fd, &ev, sizeof(ev)) < 0) {}
+	char r[64];
+	phoned(on ? "vibra 800\n" : "vibra 0\n", r, sizeof(r), 500);
 }
 
 /* ---------- the call screen ---------- */
