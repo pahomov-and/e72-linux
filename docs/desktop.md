@@ -253,6 +253,9 @@ incoming route, decodes messages (GSM 7-bit, UCS-2, concatenated) and stores one
 `/var/lib/e72-phone/sms/` (`inbox/<n>.new` unread, `inbox/<n>.sms` read, `sent/`); it sends through its socket
 `/run/e72-phoned.sock` (`e72-phoned send <number> <text>` from a terminal).
 
+A new message: a toast, the screen lights up and a short vibration (not during a call); while it stays unread,
+the trackpad light flashes with the screen dimmed or off (`e72-lights`).
+
 | Screen | Keys |
 |---|---|
 | Conversations (newest first, envelope = unread) | Up/Down, Enter: open, Call: reply, Menu: new message / delete, `n`: new, Esc: back |
@@ -503,11 +506,11 @@ Network section (←/→ or Enter switches immediately):
   DIM s — the screen dims and the keyboard light goes off, after another OFF s — the screen light is off (`gazoo-pwm0` = 0).
 - **Lights on the E72** (found with the `bltest` test on the phone): **screen = `gazoo-pwm0`** (0–127; on the E5 this was the
   keyboard), **keyboard = LP5523** on "HS I2C port 3" (0x33, PWM channels 0–3, registers 0x16–0x19; Symbian
-  leaves it on), **trackpad (Navi) = LP5523, one of channels 4–8** (which one — to be determined). The panel's DCS brightness
+  leaves it on), **trackpad (Navi) = LP5523 D7 and D8** (PWM registers 0x1c–0x1d, current 10 mA as Symbian sets it; checked on the phone). The panel's DCS brightness
   (`backlight/panel`) has almost no effect on the light — we keep it at 255. Panel sleep (`fb0/blank`) is not used:
   after it the backlight did not come back. busybox `i2cset` — register in hex only!
 - Settings → Brightness (auto from the light sensor / 20…255), Dim screen after, Then off after
-  (including never), Keyboard light (auto = off in bright light / on / off). ←/→ — applied immediately:
+  (including never), Keyboard light (auto = off in bright light / on / off), Notification light (on / off). ←/→ — applied immediately:
   `/etc/e72-lights.conf` is written and the daemon re-reads it (SIGHUP; started if it is not running).
 
 ## Rule: C/C++ on the phone
@@ -572,7 +575,8 @@ shell loops with forks. One-off shell commands (`wifi`, `bat`, `vib`) are accept
 - Settings → **Trackpad speed** 1–5 (default 3): pointer ×0.5/0.75/1/1.5/2 (the remainder accumulates in
   1/4 px), arrows — 40/32/24/18/12 counts per arrow.
 - File `~/.config/e72shell/ofn`: mode, swap, invx, invy, speed. Raw Δ: `/tmp/ofn.log`.
-- Trackpad backlight (LP5523, one of channels 4–8) — for notifications, later.
+- Trackpad backlight (LP5523 D7, D8) — the notification light: `e72-lights` flashes it once every 3 s while the screen is
+  dimmed or off and there is an unread SMS or a missed call not seen yet (Settings → Notification light).
 
 ## Stages
 

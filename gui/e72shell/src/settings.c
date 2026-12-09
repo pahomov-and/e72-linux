@@ -195,13 +195,15 @@ static const char * const bright_v[] = {"150", "200", "255", "20", "40", "70", "
 static const char * const dim_v[] = {"15", "10", "30", "60", "120", "0"};
 static const char * const off_v[] = {"45", "15", "30", "60", "120", "300", "600", "0"};
 static const char * const kbd_v[] = {"auto", "on", "off"};
+static const char * const notify_v[] = {"on", "off"};
 static opt_t opts[] = {
 	{"BRIGHT", LV_SYMBOL_IMAGE "  Brightness", bright_v, 8, 0},
 	{"DIM", LV_SYMBOL_EYE_CLOSE "  Dim screen after", dim_v, 6, 0},
 	{"OFF", LV_SYMBOL_POWER "  Then off after", off_v, 8, 0},
 	{"KBD", LV_SYMBOL_KEYBOARD "  Keyboard light", kbd_v, 3, 0},
+	{"NOTIFY", LV_SYMBOL_BELL "  Notification light", notify_v, 2, 0},
 };
-#define NOPTS 4
+#define NOPTS 5
 static const char * const ofn_v[] = {"arrows", "pointer", "off"};
 
 static void lights_load(void) {
@@ -427,22 +429,25 @@ static const srow_t r_net[] = {
 	{LV_SYMBOL_EDIT, "APN", v_apn, NULL, e_apn},
 };
 
-/* display and lights: the four /etc/e72-lights.conf options */
+/* display and lights: the /etc/e72-lights.conf options */
 static void v_opt(int i, char * b, size_t n) { opt_text(&opts[i], b, n); }
 static void c_opt(int i, int d) { opt_t * o = &opts[i]; o->cur = (o->cur + (d > 0 ? 1 : o->nvals - 1)) % o->nvals; lights_apply(); }
 static void v_o0(char * b, size_t n) { v_opt(0, b, n); }
 static void v_o1(char * b, size_t n) { v_opt(1, b, n); }
 static void v_o2(char * b, size_t n) { v_opt(2, b, n); }
 static void v_o3(char * b, size_t n) { v_opt(3, b, n); }
+static void v_o4(char * b, size_t n) { v_opt(4, b, n); }
 static void c_o0(int d) { c_opt(0, d); }
 static void c_o1(int d) { c_opt(1, d); }
 static void c_o2(int d) { c_opt(2, d); }
 static void c_o3(int d) { c_opt(3, d); }
+static void c_o4(int d) { c_opt(4, d); }
 static const srow_t r_disp[] = {
 	{LV_SYMBOL_IMAGE, "Brightness", v_o0, c_o0, NULL},
 	{LV_SYMBOL_EYE_CLOSE, "Dim screen after", v_o1, c_o1, NULL},
 	{LV_SYMBOL_POWER, "Then off after", v_o2, c_o2, NULL},
 	{LV_SYMBOL_KEYBOARD, "Keyboard light", v_o3, c_o3, NULL},
+	{LV_SYMBOL_BELL, "Notification light", v_o4, c_o4, NULL},
 };
 
 /* input */

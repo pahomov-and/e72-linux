@@ -10,7 +10,10 @@
  *
  * Settings: /etc/e72-lights.conf, re-read on SIGHUP (e72shell sends it):
  *   DIM=15 (s to dim, 0 never)  OFF=45 (s more to off, 0 never)
- *   BRIGHT=150 (1..255 or auto)  KBD=auto|on|off  KBD_LEVEL=183
+ *   BRIGHT=150 (1..255 or auto)  KBD=auto|on|off  KBD_LEVEL=183  NOTIFY=on|off
+ * Notification light: while the screen is dimmed or off and there is an unread SMS
+ * (/run/e72-phoned.state "unread <n>") or a missed call not seen yet (/var/lib/e72-phone/missed),
+ * the navi key light (LP5523 D7, D8) flashes once every BLINK_MS.
  * Any event on the keypad counts as activity: e72shell writes an EV_MSC there
  * when the trackpad moves. Pid in /run/e72-lights.pid. */
 #include <dirent.h>
@@ -32,8 +35,14 @@
 #define CONF "/etc/e72-lights.conf"
 #define PIDF "/run/e72-lights.pid"
 #define DIMLEVEL 10
+#define SMS_STATE "/run/e72-phoned.state"
+#define MISSED "/var/lib/e72-phone/missed"
+#define BLINK_MS 3000   /* one flash per period */
+#define FLASH_MS 120
+#define NAVI_PWM 0x1c   /* LP5523 PWM of D7 and D8 (0x1c, 0x1d): the navi key light */
+#define NAVI_CUR 0x2c   /* their current, 0.1 mA steps */
 
-static int dim_s = 15, off_s = 45, bright = 150, kbd_mode = 0 /* 0 auto 1 on 2 off */, kbd_level = 183;
+static int dim_s = 15, off_s = 45, bright = 150, kbd_mode = 0 /* 0 auto 1 on 2 off */, kbd_level = 183, notify = 1;
 static volatile sig_atomic_t reload, quit;
 static int lp = -1;   /* i2c fd at 0x33 */
 static char lux_path[128];
@@ -57,7 +66,7 @@ static int get(const char * p, int def) {
 static void load(void) {
 	FILE * f = fopen(CONF, "r");
 	char l[80];
-	dim_s = 15; off_s = 45; bright = 150; kbd_mode = 0; kbd_level = 183;
+	dim_s = 15; off_s = 45; bright = 150; kbd_mode = 0; kbd_level = 183; notify = 1;
 	while(f && fgets(l, sizeof(l), f)) {
 		char * eq = strchr(l, '=');
 		if(!eq || l[0] == '#') continue;
@@ -68,6 +77,7 @@ static void load(void) {
 		else if(!strcmp(l, "BRIGHT")) bright = !strcmp(eq, "auto") ? -1 : atoi(eq);
 		else if(!strcmp(l, "KBD")) kbd_mode = !strcmp(eq, "on") ? 1 : !strcmp(eq, "off") ? 2 : 0;
 		else if(!strcmp(l, "KBD_LEVEL")) kbd_level = atoi(eq);
+		else if(!strcmp(l, "NOTIFY")) notify = strcmp(eq, "off") != 0;
 	}
 	if(f) fclose(f);
 }
@@ -78,6 +88,43 @@ static void kbd(int v) {
 		unsigned char b[2] = {(unsigned char)r, (unsigned char)v};
 		if(write(lp, b, 2)) {}
 	}
+}
+
+static void lp_set(int reg, int v) {
+	unsigned char b[2] = {(unsigned char)reg, (unsigned char)v};
+	if(lp >= 0 && write(lp, b, 2)) {}
+}
+
+static int lp_get(int reg) {
+	unsigned char r = (unsigned char)reg, v;
+	if(lp < 0 || write(lp, &r, 1) != 1 || read(lp, &v, 1) != 1) return -1;
+	return v;
+}
+
+static void navi(int v) {
+	lp_set(NAVI_PWM, v);
+	lp_set(NAVI_PWM + 1, v);
+}
+
+/* the navi LEDs as Symbian leaves them (10 mA), also when Linux took over before Symbian set them */
+static void navi_init(void) {
+	for(int r = NAVI_CUR; r <= NAVI_CUR + 1; r++)
+		if(lp_get(r) == 0) lp_set(r, 0x64);
+	navi(0);
+}
+
+/* an unread SMS or a missed call not seen yet */
+static int pending(void) {
+	int n = 0;
+	FILE * f = fopen(SMS_STATE, "r");
+	if(f) { if(fscanf(f, "unread %d", &n) != 1) n = 0; fclose(f); }
+	return n > 0 || get(MISSED, 0) > 0;
+}
+
+static long long now_ms(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int open_lp(void) {
@@ -159,10 +206,12 @@ int main(void) {
 	load();
 	find_lux();
 	lp = open_lp();
+	navi_init();
 	int kb = open_keypad();
 	enum { ON, DIM, OFF } st = ON;
 	lit();
 	time_t last = time(NULL);
+	long long blink_at = 0;
 	while(!quit) {
 		if(reload) { reload = 0; load(); lit(); st = ON; last = time(NULL); }
 		int left;   /* seconds until the next state change, -1 = none */
@@ -171,8 +220,20 @@ int main(void) {
 		else if(st == DIM) left = off_s ? dim_s + off_s - (int)(now - last) : -1;
 		else left = -1;
 		if(left == 0 || (left < 0 && left != -1)) left = 0;
+		int wait = left < 0 ? -1 : left * 1000;
+		/* the notification light: only while the screen is dimmed or off */
+		if(notify && st != ON && lp >= 0) {
+			long long t = now_ms();
+			if(t >= blink_at) {
+				blink_at = t + BLINK_MS;
+				if(pending()) { navi(255); usleep(FLASH_MS * 1000); navi(0); }
+			}
+			int b = (int)(blink_at - t);
+			if(b < 0) b = 0;
+			if(wait < 0 || b < wait) wait = b;
+		}
 		struct pollfd p = {.fd = kb, .events = POLLIN};
-		int r = poll(&p, kb >= 0 ? 1 : 0, left < 0 ? -1 : left * 1000);
+		int r = poll(&p, kb >= 0 ? 1 : 0, wait);
 		if(r < 0 && errno == EINTR) continue;
 		if(r > 0) {
 			struct input_event ev[16];
@@ -182,6 +243,7 @@ int main(void) {
 			last = time(NULL);
 			continue;
 		}
+		if(left < 0 || wait < left * 1000) continue;   /* woken for the notification light */
 		/* timeout: next state */
 		if(st == ON && dim_s) { st = DIM; put(SCREEN, DIMLEVEL); kbd(0); }
 		else if(off_s) { st = OFF; put(SCREEN, 0); kbd(0); }

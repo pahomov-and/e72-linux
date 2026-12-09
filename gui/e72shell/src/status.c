@@ -5,7 +5,7 @@
  * 2G/3G is green while mobile data is connected (e72-gprsd), blue while it connects, orange when the
  * modem's SIM link is lost (e72rt, until reboot), a dim "off" in flight mode.
  * Unread messages: /run/e72-phoned.state ("unread <n>", utils/e72-phoned.c), read every second; a rise
- * shows a toast and wakes the screen.
+ * shows a toast, wakes the screen and buzzes (not in a call).
  * Calls (phone.c): a green handset during a call, an orange one with the count of missed calls not seen
  * yet (a rise shows a toast). */
 #include "shell.h"
@@ -125,6 +125,7 @@ static void update_sms(void) {
 	if(n > sms_seen && sms_seen >= 0) {
 		shell_toast("New message (%d unread)", n);
 		shell_wake_lights();
+		if(!phone_in_call()) phone_vibrate(300);   /* the ringing has its own; in a call the earpiece is at the ear */
 	}
 	sms_seen = n;
 	char t[24];
