@@ -33,7 +33,7 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `rootfs/` | SD card rootfs (Alpine armhf) |
 | `gui/e72shell/` | the desktop (LVGL, C); `lang/` interface languages |
 | `gui/lvgl-bench/` | LVGL speed test on the phone |
-| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon) |
+| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, calls and SMS daemon, a snapshot of the peripheral set-up) |
 | `audio/` | sound through the modem DSP: `dsppcm` (the DSP's PCM ring), `e72pcm` (test tone), `e72-audiod` (ALSA bridge); GPL-2.0 |
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
 | `tools/` | host tools (USB serial shell, Wi-Fi extraction, recorder analysis in `tools/rec/`) |
@@ -59,26 +59,30 @@ or an `Image` with Wi-Fi firmware built in.
 
 | Area | State |
 |---|---|
-| Boot from Symbian (an app, flash untouched), kernel 6.12, rootfs on the SD card | ✅ |
+| Boot from Symbian (an app, flash untouched), kernel 6.12, rootfs on the SD card | ✅ Linux takes over ~16 s after power-on (early start), or from the menu |
 | Display, keyboard (Fn/Sym layout), screen and keyboard backlight, auto dimming | ✅ |
 | Desktop e72shell: shortcuts and folders, terminal tabs, Wi-Fi manager, Settings | ✅ |
+| Multitasking: full-screen programs to the background, a switcher for programs and terminal tabs, games paused during a call | ✅ (the call screen over a full-screen program is new, not checked with a real call yet) |
+| Browser: NetSurf, elinks in the terminal | ✅ |
 | Interface languages: English, Ukrainian | ✅ |
 | Optical trackpad (Navi): arrows or mouse pointer | ✅ |
 | Wi-Fi, SSH, NTP, time zones | ✅ |
-| Mobile network: GSM registration, GPRS data that connects by itself, signal in the status bar | ✅ |
-| Modem DSP fault: the modem stops after 20 min – 1 h until a reboot | 🔴 under investigation |
-| Sound: loudspeaker through the modem DSP, ALSA | 🔶 plays, with dropouts; no headphones, microphone or in-call audio |
+| Mobile network: GSM registration, GPRS data that connects by itself, signal in the status bar | ✅ (the SIM receive FIFO is drained in the kernel: no SIM loss on long replies) |
+| Calls: incoming and outgoing, voice both ways, loudspeaker, volume, mute; Phone app with contacts and call log | ✅ no ringtone yet (vibration), no DTMF, no USSD |
+| SMS: sending and receiving, Messages app, unread count in the status bar | ✅ |
+| Modem DSP fault | 🔶 the frequent one (0x12) is fixed; a rare one in idle (0x23, twice, at 597 MHz) is under investigation |
+| Sound: loudspeaker through the modem DSP, ALSA | 🔶 plays, with dropouts; no headphones yet |
 | Battery: level, USB charging, charge limit | ✅ |
 | CPU frequency 192 / 450 / 597 MHz at run time, per shortcut | ✅ |
 | Sensors: accelerometer, compass, ambient light | ✅ values readable (IIO); not used by apps yet |
 | Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
-| Calls, SMS | ❌ |
 | Bluetooth, GPS, camera, FM radio | ❌ |
 | GSM / 3G mode switch | ❌ only from Symbian |
 
-Planned next: a long run of the modem at 450 MHz (does the DSP fault follow the CPU clock?),
-sound without dropouts and with headphones, finer CPU frequency steps, screen rotation from the
-accelerometer, calls and SMS.
+Planned next: long idle runs of the modem at 450 and 597 MHz (does the 0x23 DSP fault follow the CPU
+clock?), all peripheral set-up done by Linux itself (so that the moment Linux takes over from Symbian
+does not matter), USSD and other GSM services, a ringtone, sound without dropouts and with headphones,
+screen rotation from the accelerometer.
 
 The desktop is described in [docs/desktop.md](docs/desktop.md), the SD card in
 [docs/sdcard.md](docs/sdcard.md), the modem recorder in [docs/recorder.md](docs/recorder.md).
