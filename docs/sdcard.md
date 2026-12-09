@@ -79,11 +79,22 @@ the card and writes each decision to `E:\linux\autoboot.log`:
 |---|---|
 | none | nothing happens: Symbian stays (the default) |
 | `E:\linux\autoboot` | after the wait, a "Boot Linux?" query: **Linux** / **Symbian**; Linux after 10 s without an answer |
+| `E:\linux\autoboot` with the word `noask` (e.g. `90 noask`) | Linux without a question at every boot with this card in |
 | `E:\linux\autoboot-once` | the file is deleted, then Linux boots without a question |
+| `E:\linux\symbian-once` | the file is deleted, Symbian stays at this one boot, whatever the other files say |
 
+- The package also installs `e72rec.dll`, a data recognizer that Symbian's AppArc server loads early in the
+  boot: it starts LinuxE72 long before the startup list does (77-88 s after power-on). That run waits for
+  the card, decides, and leaves `D:\linuxe72-decided`, so the later run from the startup list does nothing.
+  Measured (2026-12-09): LinuxE72 runs 7.8 s after power-on, the image is in RAM at 14.9 s, Linux takes over
+  at 16.0 s (before: 85-89 s); Wi-Fi is up about 38 s after power-on, the network registration about 89 s.
+  It works only from the phone memory (C:): AppArc loads the recognizers before the card is mounted.
+- `90 noask`: to get into Symbian, power on without the card (the slot is on the side) or delete the file
+  from Linux (`rm /card/linux/autoboot`). A Linux that keeps resetting the phone boots again at every
+  start: take the card out then.
 - Right after the decision the loader reads `Image` and the dtb into RAM, then waits until Symbian
   has brought the modem up (PN_MTC answers, its state is settled at NORMAL or RF_INACTIVE), polled every
-  250 ms. The number in either file (default 40) is the latest moment, in seconds after power-on: the
+  250 ms. The number in either file (default 90) is the latest moment, in seconds after power-on: the
   boot goes on then even without an answer. With `autoboot` the question comes after this wait; choosing
   **Symbian** gives the loaded image's RAM back. `E:\boot.log` shows the wait (`autoboot:`, `modem:`).
 - `autoboot-once` is for unattended tests: from Linux,
@@ -95,9 +106,10 @@ the card and writes each decision to `E:\linux\autoboot.log`:
 - The loader also turns the radio off before the handoff (MTC RF_INACTIVE), so Symbian's offline
   profile is no longer needed: from the "General" profile the modem registered and mobile data came up,
   with the DSP idle at the handoff (clean MDI queues). Linux turns the radio on again.
-- A test round trip (`autoboot-once`, `reboot`, back in Linux) takes about 2 minutes.
+- A test round trip (`autoboot-once`, `reboot`, back in Linux) takes about 1 minute.
 - On the desktop: Menu → **Restart into Linux** does the same (and brings back a modem whose DSP has
-  stopped); Menu → Reboot (Symbian) stays in Symbian.
+  stopped); Menu → Reboot (Symbian) writes `symbian-once` first, so it stays in Symbian also with
+  `90 noask` (for a RAM dump, for example); the boot after that is Linux again.
 - Install LinuxE72 to the phone memory (C:): the startup item names `c:\sys\bin\…`. If the installer
   did not put the startup item into the starter's folder, the first start from the menu copies it
   there from the app's own folder. `autoboot.log` shows for every run who started it and whether the

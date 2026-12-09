@@ -173,6 +173,9 @@ step_sources() {
 	git -C "$R" fetch -q "$RSRC" HEAD
 	git -C "$R" checkout -q -f --detach FETCH_HEAD
 	git -C "$RSRC" diff --binary HEAD > "$R/.e72-uncommitted.diff"
+	# new files (git add -N) from the previous build are untracked here and survive the checkout:
+	# git apply would refuse to create them again
+	git -C "$RSRC" diff --name-only --diff-filter=A HEAD | (cd "$R" && xargs -r rm -f --)
 	if [ -s "$R/.e72-uncommitted.diff" ]; then
 		echo "   + uncommitted changes of the checkout"
 		git -C "$R" apply "$R/.e72-uncommitted.diff"
@@ -233,7 +236,8 @@ step_sis() {
 		export STAGE="$R/driver/stage-e5" LDD_SRC=e5boot_ldd.cpp NO_BLOBS=1
 		# AUTOSTART: Symbian's startup list runs LinuxE72 at every boot; it boots Linux only when
 		# E:\linux\autoboot (asks, Linux after 10 s) or E:\linux\autoboot-once (no question) is there
-		ENSYMBLE_NORUN=1 AUTOSTART=1 \
+		# REC=1: e72rec.dll, a data recognizer, starts it early in the boot (AppArc), the startup list stays as the fallback
+		ENSYMBLE_NORUN=1 AUTOSTART=1 REC=1 \
 		RB_DEFS="-DRB_IMAGE_BOOT -DRB_E5 -DRB_E5_ISAH -DRB_E72 -DRB_AUTOSTART -DRB_LOGPHYS=0x17000000u" \
 			CAPTION=LinuxE72 ICON=../../../driver/sis/linuxe5.svg ./build_app.sh linuxe72 boot_app.cpp 0xe1000072
 		RB_DEFS="-DRB_E5 -DRB_LOGPHYS=0x17000000u" CAPTION=e72logs ./build_app.sh e72logs ramread_app.cpp 0xe1000074
