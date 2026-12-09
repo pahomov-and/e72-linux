@@ -40,10 +40,10 @@ Commands:
 | Host (default) | Container | What |
 |------|-----------|-----|
 | `../var/dl/` | `/dl` | **download cache**: GCCE 4.6.3, BusyBox, Alpine packages, git clones of `rapuyama-linux`, `lv_port_linux`. Downloaded once |
-| `../var/out/` | `/out` | **result**: `Image`, `e72.dtb`, `e72-level.dtb`, `*.sis`, `gui/`, `SHA256SUMS`, `BUILDINFO.txt` |
+| `../var/out/` | `/out` | **result**: `Image`, `e72.dtb`, `e72-level.dtb`, `*.sis`, `SHA256SUMS`, `BUILDINFO.txt`; `cell/` (the kernel with the modem stack), `gui/` (desktop, utilities, SDL, games, browser), `rootfs/` (the SD card rootfs) |
 | `../var/work/` | `/work` | work trees (`rapuyama-linux` from the fork + submodules, kernel builds, `lvgl-bench`) |
 | `../private/keys/` | `/keys` | `.sis` signing certificate (RSA-1024/SHA-1). Empty → one is generated. **Private** |
-| `../private/fw/` | `/fw` (ro) | `ti-connectivity/wl1251-{fw,nvs}.bin` — built into the kernel. **Private** (MAC) |
+| `../private/fw/` | `/fw` (ro) | `ti-connectivity/wl1251-{fw,nvs}.bin` — optional: built into the kernel when present. Without them the loader takes them from the phone's ROM onto the card at the first boot. **Private** (MAC) |
 | `../ext/nokia-e72-linux` | `/e72` (ro) | the E72 port (NathansLab): only its ensymble patch is still used |
 | `../e72-kernel` | `/kernel` (ro) | the kernel (`E72_KERNEL`) |
 | `../rapuyama-linux` | `/rapuyama` (ro) | Symbian loader, initramfs, modem runtime (`E72_RAPUYAMA`) |
@@ -66,12 +66,15 @@ The container runs under the host UID/GID.
 7. Kernel 6.12 from **e72-kernel** (`../e72-kernel`, `E72_KERNEL`; github.com/pahomov-and/e72-kernel, branch
    `e72`, mounted into the container as `/kernel`, read-only): `make e72_defconfig` (step `kernel`) or
    `e72_cell_defconfig` (step `cell`) in `work/kbuild-e72` / `work/kbuild-e72-cell`, plus the machine-dependent parts:
-   initramfs (the list is built by `gen_initramfs` in `build-all.sh`, xz compression) and the wl1251 firmware from `private/fw`
+   initramfs (the list is built by `gen_initramfs` in `build-all.sh`, xz compression) and the wl1251 firmware from `private/fw` if it is there
    → `Image` (≤16 MB, otherwise the build fails), `nokia/e72.dtb`, `e72-level.dtb`; for cell — `e72-cell.dtb`,
    `e72-3g.dtb` (+ `e5.mobile=1`), modules. The kernel commit goes into `out/BUILDINFO.txt` (`describe --dirty`).
 
-The Fedora fixes from `docs/build-loader-fedora-fixes.md` (SELinux, GCCE/elf2e32 bridges, kbuild platform,
-`tramp_boot.hdr`, SHA-1) are handled in the scripts — nothing needs to be done by hand.
+8. Separate targets: the desktop and the C utilities (`gui`), SDL2 with DOSBox and ScummVM (`sdl`), the SD card rootfs
+   (`rootfs-sd`, `rootfs/mkrootfs.sh`), NetSurf (`browser`, its own Alpine container, `browser/make.sh`).
+
+The Fedora problems of the upstream loader build (SELinux, GCCE/elf2e32 bridges, kbuild platform, `tramp_boot.hdr`,
+SHA-1) are handled in the scripts — nothing needs to be done by hand.
 
 ⚠️ The `.sis` files contain upstream code without a licence — do not redistribute them. An `Image` with Wi-Fi built in contains
 Nokia/TI code and your MAC — do not publish it either.

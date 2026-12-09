@@ -44,7 +44,7 @@ Add the line to `E:\linux\cell\debug.env` (that is `/card/linux/cell/debug.env`)
 E5RT_REC=1
 ```
 
-Accepted values are `1`, `on`, `ON`. `0`, `off` or an empty value mean no recording. Any other value, a path
+Accepted values are `1`, `on`, `ON`. `0`, `off`, `OFF` or an empty value mean no recording. Any other value, a path
 included, is logged as ignored. Like any `debug.env`, the line removes `E5RT_QUIET=1`
 and raises the log to 4 MB. The recording should reproduce a normal boot, so it is better to also add
 `E5RT_QUIET=1` for it (per-descriptor `mdi rx/tx` lines load the link to the DSP):
@@ -325,7 +325,7 @@ wireshark -X lua_script:tools/rec/e72-dsp.lua <file>.pcapng
 - Known export limitations:
   - absolute TN = base TN of the channel's last f0/02 + DSP slot number. This agrees with all
     checked assignments, but is not proven for non-contiguous slot bitmaps;
-  - complete MCS-1…6 blocks sometimes get a false comment "block cut in the log … zero-padded"; the bytes themselves are correct;
+  - complete MCS-1…6 blocks sometimes get a false comment "block cut in the input … zero-padded"; the bytes themselves are correct;
   - Wireshark marks some ISI GSS frames (`GSS_CS_SERVICE_REQ`) as malformed. This is a limitation of its
     dissector.
 
@@ -349,6 +349,10 @@ tools/rec/e72rec-sim ../private/rec/003 --apdu     # byte stream to and from the
   have the same `vt`, and portions legitimately read in succession merge into one "chunk".
 - FIFO level from register 0x28 (consumer << 8 | producer): how many times it was almost full. The pointers
   are taken modulo 32, so the overflow itself is not visible from them.
+- With the kernel's RX FIFO guard (`rapuyama_sim` `rx_guard=1`, e72-kernel 2026-12-09) the bridge drains the
+  FIFO into a queue while the card talks, and the recorded 0x28 values and 0x24 bytes are what the firmware
+  got: the hardware level plus the queue. The fill shown is that view; the guard's own counters are in
+  `/sys/class/misc/rapuyama-sim/rx_guard`.
 - The bytes are taken from the recorded firmware accesses to registers 0x20 (transmit) and 0x24 (receive).
 
 ## 8. File format (in brief)
@@ -398,13 +402,16 @@ Their place is `../private/`.
 - **Inputs are fed, not checked.** Replay returns what was recorded. It will repeat a driver or DSP error
   rather than detect it. Only firmware outputs and checksums are compared.
 - Build binding: `.text` CRC (checked by the runtime) plus md5 (checked by `e72-replay`). A recording from a build
-  that is not in `../var/out/cell-debug/` cannot be replayed.
+  that is not in `../var/out/cell-debug/` cannot be replayed. The runtime itself can be told to go on with
+  another build (`E72RR_FOREIGN_TEXT=1`, e.g. a fixed runtime on an old recording): it follows the recorded
+  inputs until its behaviour changes and reports that divergence. `e72-replay --env` passes only `E5RT_*`,
+  so this needs the runtime started by hand.
 - **Unaligned accesses.** The phone's kernel fixes up unaligned LDM/STM/LDRD/STRD, while qemu-arm gives
   SIGBUS on them: in replay this is a fatal signal and a divergence from the recording. The `/proc/cpu/alignment` counters
   in `meta.txt` (before and after) and in `END` show whether such fixups happened during recording.
-- **Not tested on the phone:**
-  - the boot step, `e72-rec-stop.sh`;
-  - recording with real devices: the `SIM_MMIO`, `DSP_GET` and `POOL2_PREAD` kinds do not occur offline;
+- **On the phone** the boot step and `e72-rec-stop.sh` are in use (recordings since 2026-12-05), and `SIM_MMIO`
+  (older runtimes) and `SIM_IOCTL` records come from the real SIM controller. **Not seen yet:**
+  - the `DSP_GET` and `POOL2_PREAD` kinds (in none of the phone recordings so far);
   - card speed and behaviour with a full card;
   - watcher check points from the SIM trap handler and from the DSP_GET stack.
 - `--continue` after skipping records resynchronises by site. Watchers do not fire on skipped records,

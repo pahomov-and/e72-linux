@@ -67,7 +67,9 @@ name. Card partitions mounted on the host are unmounted by the script itself.
 3. Start LinuxE72. `dmesg` should show `switching to the rootfs on /dev/mmcblk0p2`, and `mount` shows `/` on mmcblk0p2.
 4. Network: `wifi scan` → `wifi '<SSID>' '<password>'`, then `apk update && apk add <package>`.
 
-The root password on the rootfs is not set (Alpine: locked). To log in over ssh: `passwd`, then `ssh-server on`.
+ssh: at every boot a dropbear server starts on port 22 for the keys in `E:\linux\authorized_keys` (`mksd.sh` puts
+`~/.ssh/id_rsa.pub` there; keys only, `e72-boot.sh`). The root password on the rootfs is not set (Alpine: locked); for
+a password login instead: `passwd`, then `ssh-server on` (OpenSSH, `apk add openssh-server nftables` first).
 
 ## Booting into Linux automatically (dual boot)
 

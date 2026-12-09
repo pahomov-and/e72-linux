@@ -5,7 +5,7 @@
 Working name: **e72shell**.
 
 **Decisions (2026-12-03):** the home screen is switchable: 4×3 grid / small list / large list ·
-time: NTP + immediate hand-over from Symbian · started with the `gui` command, autostart after debugging · interface in
+time: NTP + immediate hand-over from Symbian · started at boot (`gui` for a manual start) · interface in
 English, but fonts with Cyrillic etc. (Terminus/Unifont) for the terminal, editor and viewer ·
 cursor: research of the optical sensor (B) in the Symbian dump, along with an inventory of all drivers.
  A single process on LVGL 9/10 (fbdev `/dev/fb0` + evdev `/dev/input/event1`), 320×240 screen,
@@ -34,7 +34,7 @@ keyboard only. Measured: LVGL uses ~10 % CPU and 2.2 MB RAM (see `docs/gui-lvgl-
 │  ▣        ▣        ▣        ▣      │  typing letters = search by name (QWERTY!)
 │ Python    nano     Sett.    …      │  more than 12 → pages (Fn+↑/↓)
 ├────────────────────────────────────┤
-│ [Esc] Menu         Alt+Tab windows │  soft key hints 16 px
+│ Menu: options Call: view Enter: run│  soft key hints 16 px
 └────────────────────────────────────┘
 ```
 
@@ -86,8 +86,7 @@ keyboard only. Measured: LVGL uses ~10 % CPU and 2.2 MB RAM (see `docs/gui-lvgl-
     the letter on the right.
 - Start at boot: instead of getty on tty1 (via `inittab`); the `gui` command on the console for manual start.
   Emergency exit: Ctrl+Alt+Backspace → plain console.
-- Build: in docker, as now; dynamic linking against musl from the rootfs (Alpine armhf sysroot), so as to
-  use `libvterm` and `wpa_ctrl` from Alpine.
+- Build: in docker; static, with LVGL and libvterm built from source (`gui/e72shell/build.sh`).
 
 ## Folders and games
 
@@ -130,22 +129,21 @@ Format — **a subset of freedesktop `.desktop`**: standard, easy to understand,
 Name=htop
 Name[uk]=Процеси
 Exec=htop -d 20                  ; arguments as in sh, no %-codes
-Icon=chart                       ; name of a built-in LVGL icon or path to a 32×32 PNG
+Icon=chart                       ; name of a built-in icon (an unknown name gets the file icon)
 Terminal=true                    ; true → terminal tab, false → full screen
 Categories=System;
-X-E72-Hotkey=Alt+H               ; global hotkey (optional)
 X-E72-Builtin=wifi               ; built-in e72shell application instead of Exec (optional)
 X-E72-Trackpad=pointer           ; trackpad: pointer (mouse), arrows (arrow keys), off; without the key — off
 X-E72-CPU=high                   ; CPU frequency while the program runs: low|mid|high|auto|keep; without the key — same as the desktop
-X-E72-Cwd=/root                  ; working directory
-X-E72-Env=TERM=xterm-256color    ; extra variables
+X-E72-Cwd=/root                  ; working directory (Path= works too)
+X-E72-Folder=Games               ; the folder on the home screen (Categories=Game; also puts it into Games)
+X-E72-Font=4x6                   ; terminal font of the tab: 4x6, 5x8, 6x10, 6x12, 8x14, 8x16
 ```
 
 - Order and favourites on the home screen: `~/.config/e72shell/home.conf` (list of file names), the rest —
   alphabetically after them.
-- Creating a shortcut: in the GUI (Menu → "New shortcut": name, command, terminal yes/no) and from the console:
-  `e72-app add "Name" "command args" [--term]`. Both write a `.desktop` to `~/.local/share/applications/`.
-- The shell re-reads the directories when returning to the home screen (inotify — later).
+- Creating a shortcut: write a `.desktop` file into `~/.local/share/applications/` (no editor in the GUI yet).
+- Menu → Reload shortcuts re-reads the directories (no automatic re-read yet).
 
 ## Status bar
 
@@ -170,7 +168,7 @@ X-E72-Env=TERM=xterm-256color    ; extra variables
 - **Wi-Fi:** a "fan" (dot + 3 arcs), level from `wpa_supplicant` (`SIGNAL_POLL` → 0–3 arcs).
   - Orange — connected, but no IP; `x` — Wi-Fi is off.
   - The shape deliberately differs from the mobile network bars.
-- **Battery:** `capacity` %, lightning bolt when `status=Charging`; polled every 30 s.
+- **Battery:** `capacity` %, lightning bolt when `status=Charging`; polled every second (a plugged cable shows at once).
 - **Clock:** `HH:MM`; while the time is not set (year < 2025) — `--:--`.
 - **Volume** (`src/volume.c`): speaker icon. Grey — no sound card: E72 sound goes through the modem DSP,
   see `../../docs/audio.md`. Crossed out — sound muted.
@@ -192,9 +190,10 @@ X-E72-Env=TERM=xterm-256color    ; extra variables
 ### Clock without RTC
 
 1. **NTP** (`busybox ntpd -q`) right after Wi-Fi gets an IP. Works only with a network.
-2. **Time from Symbian** (proposed): the LinuxE72 loader adds `e72.time=<unix>` to the kernel command line
-   (+ time zone), `init.sh` does `date -s`. The clock is correct right after boot, without a network. Requires a change to
-   the loader (.sis), which we build ourselves anyway.
+2. **Time from Symbian** (done): right before the handoff the LinuxE72 loader writes Symbian's clock and UTC offset to
+   `E:\linux\e72-time`; `e72-boot.sh` sets the clock from it (plus the uptime) and deletes the file. The clock is
+   right after boot, without a network. Unless the user set a time zone, `/etc/TZ` is made from the offset (marked
+   by `/etc/TZ.e72auto`).
 3. Time zone: `/etc/TZ` (musl understands a POSIX string, e.g. `EET-2EEST,M3.5.0/3,M10.5.0/4`).
 
 ## Wi-Fi manager (done, `src/wifi.c`)
@@ -278,7 +277,8 @@ path (audio server control `14` with the values Symbian uses in a call) and writ
 | Call | Keys |
 |---|---|
 | Incoming | Call or Enter: answer, End: reject, voice key: silence |
-| Outgoing / talking | End: hang up, `s`: loudspeaker, `m` or voice key: microphone off/on, side keys: volume 0–9, Menu: options, Esc: hide (Call brings it back) |
+| Outgoing | End or Esc: hang up |
+| Talking | End: hang up, `s`: loudspeaker, `m` or voice key: microphone off/on, side keys: volume 0–9, Menu or Enter: options, Esc: hide (Call brings it back) |
 
 - **Phone app**, three tabs (Left/Right): **Dial** (typing a number suggests contacts), **Log** (incoming, outgoing,
   missed; Call/Enter calls back, Menu: save as a contact, send a message, clear the log), **Contacts** (typing
@@ -486,7 +486,9 @@ Network section (←/→ or Enter switches immediately):
     channel disappeared). Retry after 10 s, then twice as long, up to 5 min; after 5 s if the connection had held for
     a minute or longer before that. No context within 180 s — restart.
   - APN change or off — `e5gprs` tears down the context (SIGTERM → deactivate).
-  - Files: `/run/e72-gprsd.state` (`off | no-modem | no-network | connecting | on <if> | retry <s>`),
+  - Files: `/run/e72-gprsd.state` (`off | no-modem | no-network | connecting | on <if> | retry <s> | sim-lost | radio-off`;
+    `sim-lost`: the firmware lost the SIM until a reboot, no new attempts — the 2G/3G mark turns orange, Settings says
+    "SIM lost: reboot"),
     `/run/e72-gprsd.log` (`e5gprs` output, private: it contains the address from the network), `/run/e72-gprsd.pid`.
   - The policy is the same as the upstream E5 `mobile` script (metric 600, DNS only without Wi-Fi), but in C.
 - Testing on a PC: build with `-DETC=... -DVAR_RUN=... -DE5GPRS_CARD=...` and a fake `e5gprs` in
@@ -497,7 +499,7 @@ Network section (←/→ or Enter switches immediately):
 
 - `/bin/e72-lights` — a daemon in C (`utils/e72-lights.c`, replaces the upstream shell loop on the SD rootfs; one
   process, poll on the keyboard, no forks; re-reads the config on SIGHUP, pid in `/run/e72-lights.pid`): on a key press — light, after
-  DIM s — the screen dims and the keyboard light goes off, after another OFF s — the screen is turned off (`fb0/blank`).
+  DIM s — the screen dims and the keyboard light goes off, after another OFF s — the screen light is off (`gazoo-pwm0` = 0).
 - **Lights on the E72** (found with the `bltest` test on the phone): **screen = `gazoo-pwm0`** (0–127; on the E5 this was the
   keyboard), **keyboard = LP5523** on "HS I2C port 3" (0x33, PWM channels 0–3, registers 0x16–0x19; Symbian
   leaves it on), **trackpad (Navi) = LP5523, one of channels 4–8** (which one — to be determined). The panel's DCS brightness
@@ -505,7 +507,7 @@ Network section (←/→ or Enter switches immediately):
   after it the backlight did not come back. busybox `i2cset` — register in hex only!
 - Settings → Brightness (auto from the light sensor / 20…255), Dim screen after, Then off after
   (including never), Keyboard light (auto = off in bright light / on / off). ←/→ — applied immediately:
-  `/etc/e72-lights.conf` is written, the daemon is restarted.
+  `/etc/e72-lights.conf` is written and the daemon re-reads it (SIGHUP; started if it is not running).
 
 ## Rule: C/C++ on the phone
 
@@ -526,9 +528,10 @@ shell loops with forks. One-off shell commands (`wifi`, `bat`, `vib`) are accept
 ## Terminal (done, `src/term.c`)
 
 - **libvterm 0.3.3** (MIT) parses escape sequences, `forkpty` — a shell or the shortcut's program,
-  cells are drawn into an LVGL canvas with a PSF font from `/usr/share/consolefonts` (Terminus: Latin, Cyrillic,
-  box drawing; 256 characters). `TERM=xterm-256color`, 256 colours, alternate screen (mc, htop, less).
-- Fonts (Menu → Font, cycling, remembered in `~/.config/e72shell/termfont`): **5×8 → 64×27**, 6×10 → 53×22
+  cells are drawn into an LVGL canvas with a PSF font from `/usr/share/e72/fonts` (Terminus built from source: Latin,
+  Cyrillic, box drawing, « » „ “ … № €, 1356 glyphs; without it Alpine's 256-glyph console cut from
+  `/usr/share/consolefonts`). `TERM=xterm-256color`, 256 colours, alternate screen (mc, htop, less).
+- Fonts (Menu → Font, cycling, remembered in `~/.config/e72shell/termfont`): 4×6 → 80×37 (games), **5×8 → 64×27**, 6×10 → 53×22
   (X11 misc-fixed, public domain, BDF → PSF2 `fonts/bdf2psf.py`, installed into `/usr/share/e72/fonts`),
   6×12 → 53×18 (Terminus, default), 8×14 → 40×15, 8×16 → 40×13.
 - Colours: `/etc/profile.d/e72-colors.sh` — coloured prompt (host green, path blue, `#` red),

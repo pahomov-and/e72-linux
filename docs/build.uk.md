@@ -40,10 +40,10 @@
 | Хост (за замовчуванням) | Контейнер | Що |
 |------|-----------|-----|
 | `../var/dl/` | `/dl` | **кеш завантажень**: GCCE 4.6.3, BusyBox, пакети Alpine, git-клони `rapuyama-linux`, `lv_port_linux`. Завантажується один раз |
-| `../var/out/` | `/out` | **результат**: `Image`, `e72.dtb`, `e72-level.dtb`, `*.sis`, `gui/`, `SHA256SUMS`, `BUILDINFO.txt` |
+| `../var/out/` | `/out` | **результат**: `Image`, `e72.dtb`, `e72-level.dtb`, `*.sis`, `SHA256SUMS`, `BUILDINFO.txt`; `cell/` (ядро зі стеком модема), `gui/` (робочий стіл, утиліти, SDL, ігри, браузер), `rootfs/` (rootfs для SD-карти) |
 | `../var/work/` | `/work` | робочі дерева (`rapuyama-linux` з форку + підмодулі, збирання ядра, `lvgl-bench`) |
 | `../private/keys/` | `/keys` | сертифікат підпису `.sis` (RSA-1024/SHA-1). Порожньо → буде згенеровано. **Приватне** |
-| `../private/fw/` | `/fw` (ro) | `ti-connectivity/wl1251-{fw,nvs}.bin` — вбудовуються в ядро. **Приватне** (MAC) |
+| `../private/fw/` | `/fw` (ro) | `ti-connectivity/wl1251-{fw,nvs}.bin` — необов'язково: якщо є, вбудовуються в ядро. Без них завантажувач бере їх з ROM телефона на карту під час першого завантаження. **Приватне** (MAC) |
 | `../ext/nokia-e72-linux` | `/e72` (ro) | порт E72 (NathansLab): з нього ще використовується лише патч ensymble |
 | `../e72-kernel` | `/kernel` (ro) | ядро (`E72_KERNEL`) |
 | `../rapuyama-linux` | `/rapuyama` (ro) | завантажувач Symbian, initramfs, середовище модема (`E72_RAPUYAMA`) |
@@ -66,12 +66,15 @@
 7. Ядро 6.12 з **e72-kernel** (`../e72-kernel`, `E72_KERNEL`; github.com/pahomov-and/e72-kernel, гілка
    `e72`, монтується в контейнер як `/kernel` лише для читання): `make e72_defconfig` (крок `kernel`) або
    `e72_cell_defconfig` (крок `cell`) у `work/kbuild-e72` / `work/kbuild-e72-cell`, а також те, що залежить від машини:
-   initramfs (список будує `gen_initramfs` у `build-all.sh`, стиснення xz) і прошивка wl1251 з `private/fw`
+   initramfs (список будує `gen_initramfs` у `build-all.sh`, стиснення xz) і прошивка wl1251 з `private/fw`, якщо вона там є
    → `Image` (≤16 МБ, інакше збирання завершується з помилкою), `nokia/e72.dtb`, `e72-level.dtb`; для cell — `e72-cell.dtb`,
    `e72-3g.dtb` (+ `e5.mobile=1`), модулі. Коміт ядра записується в `out/BUILDINFO.txt` (`describe --dirty`).
 
-Виправлення для Fedora з `docs/build-loader-fedora-fixes.md` (SELinux, мости GCCE/elf2e32, платформа kbuild,
-`tramp_boot.hdr`, SHA-1) враховано у скриптах — нічого вручну робити не потрібно.
+8. Окремі цілі: робочий стіл і утиліти на C (`gui`), SDL2 з DOSBox і ScummVM (`sdl`), rootfs для SD-карти
+   (`rootfs-sd`, `rootfs/mkrootfs.sh`), NetSurf (`browser`, власний контейнер на Alpine, `browser/make.sh`).
+
+Проблеми збирання завантажувача upstream на Fedora (SELinux, мости GCCE/elf2e32, платформа kbuild, `tramp_boot.hdr`,
+SHA-1) враховано у скриптах — нічого вручну робити не потрібно.
 
 ⚠️ Файли `.sis` містять код upstream без ліцензії — не поширюйте їх. `Image` з вбудованим Wi-Fi містить
 код Nokia/TI і ваш MAC — його також не публікуйте.

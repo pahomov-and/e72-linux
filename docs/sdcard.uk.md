@@ -67,7 +67,9 @@ FW і MAC Wi-Fi та буфери звуку записує сам завант�
 3. Запустіть LinuxE72. У `dmesg` має бути `switching to the rootfs on /dev/mmcblk0p2`, а `mount` показує `/` на mmcblk0p2.
 4. Мережа: `wifi scan` → `wifi '<SSID>' '<пароль>'`, потім `apk update && apk add <пакет>`.
 
-Пароль root на rootfs не задано (в Alpine: заблоковано). Щоб входити через ssh: `passwd`, потім `ssh-server on`.
+ssh: під час кожного завантаження на порту 22 запускається сервер dropbear для ключів з `E:\linux\authorized_keys`
+(`mksd.sh` кладе туди `~/.ssh/id_rsa.pub`; лише ключі, `e72-boot.sh`). Пароль root на rootfs не задано (в Alpine:
+заблоковано); щоб входити за паролем: `passwd`, потім `ssh-server on` (OpenSSH, спершу `apk add openssh-server nftables`).
 
 ## Автоматичне завантаження Linux (подвійне завантаження)
 
