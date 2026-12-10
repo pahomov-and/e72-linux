@@ -136,12 +136,14 @@ static void load_tz(void) {
 }
 
 int sketch_main(void);
+int camera_main(void);   /* camera/camera.c */
 
 int main(int argc, char ** argv) {
 	if(argc > 1 && !strcmp(argv[1], "--sketch")) return sketch_main();
 	if(argc > 1 && !strcmp(argv[1], "--reset-tty")) { int kbd_reset_tty(void); return kbd_reset_tty(); }
 	load_tz();
 	if(!getenv("HOME")) setenv("HOME", "/root", 1);
+	if(argc > 1 && !strcmp(argv[1], "--camera")) return camera_main();   /* the TZ for file names, HOME for settings */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);

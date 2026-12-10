@@ -33,7 +33,7 @@ def add(s):
     if s and re.search(r'[A-Za-z]{2}', s) and s not in keys:
         keys.append(s)
 
-for path in sorted(glob.glob(os.path.join(SRC, '*.c'))):
+for path in sorted(glob.glob(os.path.join(SRC, '**', '*.c'), recursive=True)):
     text = open(path, encoding='utf-8').read()
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
     for m in re.finditer(r'\b_\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\)', text):
