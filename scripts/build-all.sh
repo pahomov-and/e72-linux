@@ -110,8 +110,17 @@ kernel_build() {
 	fi
 	"${M[@]}" -s olddefconfig
 	"${M[@]}" -j"$(nproc)" "$@"
+	# the E72 loader (rapuyama-linux symbian-loader boot_app.cpp, KDtbOff - KZOff) takes an Image of at most
+	# 15695872 bytes, and the dtb sits 15 MB above the kernel blob: the kernel's _end (BSS included) must stay
+	# below it, or clearing the BSS wipes the dtb (an early hang with no message)
 	local sz; sz=$(stat -c %s "$K/arch/arm/boot/Image")
-	[ "$sz" -le 16777216 ] || die "Image $sz bytes > 16 MB: the E72 loader will not take it"
+	[ "$sz" -le 15695872 ] || die "Image $sz bytes > 15695872: the E72 loader will not take it"
+	# (the kernel runs at blob + 0x8000, the dtb is at blob + 0xF00000: _end - _text < 0xEF8000)
+	local text end
+	text=$(awk '$3 == "_text" { print $1 }' "$K/System.map")
+	end=$(awk '$3 == "_end" { print $1 }' "$K/System.map")
+	[ -z "$text" ] || [ -z "$end" ] || [ $((16#$end - 16#$text)) -lt $((16#ef8000)) ] ||
+		die "_end - _text = $((16#$end - 16#$text)) bytes: the BSS would run over the dtb 15 MB above the kernel"
 }
 
 kernel_rev() { # the e72-kernel commit, marked when there are uncommitted changes
@@ -453,6 +462,13 @@ step_cell() {
 	install -m 644 "$KB/sound/soundcore.ko" "$KB/sound/core/snd.ko" "$KB/sound/core/snd-timer.ko" \
 		"$KB/sound/core/snd-pcm.ko" "$KB/sound/drivers/snd-aloop.ko" "$C/snd/"
 	install -m 755 /repo/utils/e72-audio-start.sh "$C/"
+	# the camera (omap3isp + ccs and the media core, CONFIG_VIDEO_OMAP3/CCS=m): the modules of this very
+	# build only (CMA changes struct device and nothing checks module ABI here) -> /card/linux/cam
+	rm -rf "$C/cam"; mkdir -p "$C/cam"
+	local o
+	for o in $(grep '^drivers/media/' "$KB/modules.order"); do
+		arm-linux-gnueabi-strip --strip-debug -o "$C/cam/$(basename "${o%.o}.ko")" "$KB/${o%.o}.ko"
+	done
 	# for replaying flight recordings: every e72rt build is kept by the md5 of its stripped version
 	# ($OUT/cell-debug/<md5>/e72rt and e72rt.unstripped). Only the stripped one runs: the .text CRC in a
 	# recording covers the ELF header page. gdb symbols come from the unstripped one (`symbol-file`). This
