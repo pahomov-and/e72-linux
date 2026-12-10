@@ -137,6 +137,7 @@ static void load_tz(void) {
 
 int sketch_main(void);
 int camera_main(void);   /* camera/camera.c */
+int gallery_main(void);  /* gallery/gallery.c */
 
 int main(int argc, char ** argv) {
 	if(argc > 1 && !strcmp(argv[1], "--sketch")) return sketch_main();
@@ -144,6 +145,7 @@ int main(int argc, char ** argv) {
 	load_tz();
 	if(!getenv("HOME")) setenv("HOME", "/root", 1);
 	if(argc > 1 && !strcmp(argv[1], "--camera")) return camera_main();   /* the TZ for file names, HOME for settings */
+	if(argc > 1 && !strcmp(argv[1], "--gallery")) return gallery_main(); /* the TZ for file times, HOME for the cache */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);

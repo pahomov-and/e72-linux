@@ -55,7 +55,7 @@ static char * quoted(const char ** p) {
 }
 
 static entry_t * load(const char * code) {
-	char path[256], line[1024];
+	char path[256], line[4096];	/* a whole entry: the camera's key help is over 1 KB */
 	snprintf(path, sizeof(path), LANG_DIR "/%s.lang", code);
 	FILE * f = fopen(path, "r");
 	if(!f) { fprintf(stderr, "i18n: %s: no catalog, English\n", path); return NULL; }

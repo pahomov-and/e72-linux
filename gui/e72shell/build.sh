@@ -29,11 +29,27 @@ for k in LV_COLOR_FORMAT_DEFAULT LV_USE_LINUX_FBDEV LV_FONT_MONTSERRAT_24 LV_USE
 	grep -q "^#define $k " "$B/lv_conf.h" || { echo "lv_conf: $k not set"; exit 1; }
 done
 
+# TJpgDec, LVGL's copy of ChaN's JPEG decoder (src/libs/tjpgd), for the gallery (src/gallery/jdec.c): built
+# beside LVGL with a configuration of its own, Huffman lookup tables (JD_FASTDECODE 2, about 1.5 times faster,
+# 6 KB more work memory) and the scaled output (JD_USE_SCALE: at 1/8 the IDCT is skipped). The sources are
+# copied as they are; the lvgl_public.h beside them only switches the decoder on. LVGL's own JPEG image decoder
+# (LV_USE_TJPGD) stays off: its 4 KB work buffer is too small for the tables.
+TJ="$B/tjpgd"
+mkdir -p "$TJ/libs/tjpgd"
+cp "$LVGL/src/libs/tjpgd/tjpgd.c" "$LVGL/src/libs/tjpgd/tjpgd.h" "$TJ/libs/tjpgd/"
+printf '#define LV_USE_TJPGD 1\n#define LV_STDINT_INCLUDE <stdint.h>\n' > "$TJ/lvgl_public.h"
+sed -e 's/^#define JD_FASTDECODE .*/#define JD_FASTDECODE 2/' -e 's/^#define JD_USE_SCALE .*/#define JD_USE_SCALE 1/' \
+    "$LVGL/src/libs/tjpgd/tjpgdcnf.h" > "$TJ/libs/tjpgd/tjpgdcnf.h"
+for k in 'JD_FASTDECODE 2' 'JD_USE_SCALE 1' 'JD_FORMAT +0'; do   # RGB output: grey (2) would skip the colour
+	grep -Eq "^#define $k\b" "$TJ/libs/tjpgd/tjpgdcnf.h" || { echo "tjpgdcnf: $k not set"; exit 1; }
+done
+
 CC=arm-linux-gnueabi-gcc
 CFLAGS=(-O2 -g -funwind-tables -march=armv6 -mtune=arm1176jzf-s -mfpu=vfp -mfloat-abi=softfp -D_GNU_SOURCE
         -DLV_CONF_INCLUDE_SIMPLE -I"$B" -I"$(dirname "$LVGL")" -I"$LVGL" -I"$VT/include")
-mapfile -t LSRC < <(find "$LVGL/src" "$VT/src" -maxdepth 99 -name '*.c')   # lvgl + libvterm: -w
+mapfile -t LSRC < <(find "$LVGL/src" "$VT/src" "$TJ" -maxdepth 99 -name '*.c')   # lvgl + libvterm + tjpgd: -w
 mapfile -t SSRC < <(find "$HERE/src" -name '*.c')
+HDR="$(find "$HERE/src" -name '*.h' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)"   # the newest header
 obj() { echo "$B/$(echo "$1" | tr / _).o"; }
 objs=()
 for s in "${LSRC[@]}" "${SSRC[@]}"; do objs+=("$(obj "$s")"); done
@@ -44,9 +60,9 @@ echo ">> ${#LSRC[@]} lvgl + ${#SSRC[@]} e72shell files"
 		[ "$o" -nt "$s" ] && [ "$o" -nt "$B/lv_conf.h" ] && continue
 		echo "$CC ${CFLAGS[*]} -w -c $s -o $o"
 	done
-	for s in "${SSRC[@]}"; do   # our code: warnings on, rebuilt when the header changes
+	for s in "${SSRC[@]}"; do   # our code: warnings on, rebuilt when a header changes
 		o="$(obj "$s")"
-		[ "$o" -nt "$s" ] && [ "$o" -nt "$HERE/src/shell.h" ] && continue
+		[ "$o" -nt "$s" ] && [ "$o" -nt "$HDR" ] && continue
 		echo "$CC ${CFLAGS[*]} -Wall -Wextra -Wno-unused-parameter -c $s -o $o"
 	done
 } | xargs -P"$(nproc)" -I{} sh -c '{}'

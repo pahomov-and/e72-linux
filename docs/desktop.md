@@ -324,6 +324,70 @@ path (audio server control `14` with the values Symbian uses in a call) and writ
 - Known: Wikipedia answers NetSurf with "Too many requests" (its rules for unknown browsers);
   search results from DuckDuckGo lead there fine through elinks.
 
+## Gallery (done, `src/gallery/`)
+
+`e72shell --gallery`, the shortcut **Gallery** (`apps/gallery.desktop`): the camera's photos (`/card/Images`, `.jpg`)
+and videos (`/card/Videos`, `.avi`) in one list, newest first, by days (the date and time in the file name, else the
+file's time, local time). A full-screen program like the camera (both use `src/fsapp.c`: their own LVGL display
+straight into the framebuffer, the keypad read directly, the screen light, the signals); the trackpad gives arrows
+(`X-E72-Trackpad=arrows`).
+
+The list has four views. **V** (or Menu → *View: …*) goes to the next one and a short message in place of the bottom line
+names it; the last one is kept in `~/.config/e72shell/gallery.conf` (`view=0`…`3`).
+
+| View | What it shows | Arrows |
+|---|---|---|
+| **Details** (the first start) | the chosen file large (192×144, black bands for another shape) and beside it its time, picture size, file size, exposure, ISO and ⚡ when the flash fired (a video: ▶ length and frame rate); under it a strip of 5 thumbnails, the chosen one framed in the middle, a line between two days; the top line: the day | Left/Right: previous / next; Up/Down: the first file of the day before / after |
+| **Grid** | 3 thumbnails across (100×75), a video with ▶ and its length; the bottom line: the chosen file's time · picture size · file size · ISO | Left/Right: previous / next; Up/Down: the row above / below |
+| **Small grid** | 5 across (60×45); the top line: the chosen file's time · picture size · file size | as the grid |
+| **List** | a small thumbnail (48×36), the name and "time · picture size (a video: ▶ length) · size", 5 rows | Up/Down (Left/Right): previous / next |
+
+- Grid, small grid and list have a header before each day: "Today, 10 December", "Yesterday, 9 December", within the
+  last week "Mon, 8 December", older "8 December", another year "8 December 2025" (Ukrainian: "Сьогодні, 10 грудня"
+  …), the day's file count at the right and a thin line between. Each day starts a new row. Left/Right go through the
+  files across the days; Up/Down go to the row above or below, the nearest column (a short row: its last file). The
+  list scrolls as little as it can and keeps the chosen file on the screen, with its day's header when there is room.
+- In each view: centre/Enter: open; Menu: delete / info / view; D, C or Backspace: delete; Esc or End: close.
+
+| Screen | Keys |
+|---|---|
+| Photo, fitted to the screen | Left/Right: previous / next, Up or Z: zoom ×2, ×4, X: back towards ×1 (zoomed, the arrows move the picture), centre: info (name, date, file and pixel size, exposure and ISO from Exif), Esc: back to the list (zoomed: to ×1) |
+| Video, the first frame | centre: play / pause, Left/Right: 5 s back / on, Esc: back to the list |
+
+- Esc in a photo or a video comes back to the same view and file. Deleting asks "Delete this photo?" (or video): only
+  **Y** deletes; the thumbnail goes with the file, the day's count goes down, its header goes with its last file, the
+  next file is chosen.
+- What the list shows about a file (picture size, exposure, ISO, flash, a video's length and frame rate) comes from the
+  worker thread with the thumbnail (the chosen file's first) and is kept in the thumbnail's cache file: the list never
+  waits for a file. Until then it shows the time and size.
+- The details view's picture: the thumbnail scaled up at once, then the worker decodes the file at the scale the
+  picture needs (5 Mpix: 1/8 = 320×240, made 192×144; a video: its first frame) before anything else (a thumbnail
+  being made for further ahead gives way; one on the screen is let finish). When the thumbnail has to be made too,
+  one decoding gives both. The last 3 pictures are kept, so going back and forth is quick; while the keys repeat,
+  or when the next file still waits for its thumbnail, the decoding of the one passed is given up.
+- Decoding: **TJpgDec**, LVGL's copy (`src/libs/tjpgd`), built by `gui/e72shell/build.sh` from a copy with its own
+  configuration: Huffman lookup tables (about 1.5 times faster) and the 1/2…1/8 scale (at 1/8 the IDCT is skipped).
+  LVGL's copy has no descaling of its own, so `jdec.c` takes the decoder's YCbCr blocks one MCU at a time and
+  averages them into XRGB8888. A photo is decoded at the largest 1/2ⁿ that still covers the screen (5 Mpix: 1/8 =
+  320×240), a zoom at the scale it needs: never the full 5 Mpix. Baseline JPEG only: a progressive or broken file
+  shows a sign and a short reason (a damaged one: the part that is there).
+- Thumbnails (100×75, the middle 4:3 part) are made by a worker thread at a lower priority: the photo or the details
+  picture on the screen first, then the chosen file's thumbnail and the ones in view, those around them, the next
+  photo ahead, then the rest. They are kept in memory for 40 files before and after the view; the smaller ones of the
+  other views are made from them once per file and kept for 15 files around the view. On the card they are in
+  `~/.cache/e72shell/thumbs/` (one file per photo or video with what is shown about it, checked against the file's
+  size and time; the ones of deleted files go at the start; a cache of an older version is made again), so the next
+  start is quick. A video's thumbnail is its first frame.
+- Drawing: each view's cells and day headers are made once, when the view is first shown, as many as one screen can
+  show, and are moved while the list scrolls; a thumbnail is shown from the file's own pixels (no copy); a text or
+  colour is set only when it changes (LVGL draws again on every set). `layout.c` lays out the rows (days, headers,
+  the moves, the scrolling), apart from LVGL.
+- Videos (`avir.c`): Motion-JPEG AVI as the camera writes them; a recording cut short (no index) is read by walking its
+  chunks; another codec says "not a Motion JPEG video". They play in the main thread at the file's frame rate,
+  frames are skipped when decoding falls behind, the worker waits meanwhile, and the screen light stays on. A call
+  (the shell stops the program) pauses a video; coming back also reads the folders again (the camera may have added
+  some; "today" is counted again, as it is once a minute while the gallery is open).
+
 ## Sound test (done, `src/sound.c`)
 
 Built-in application (`X-E72-Builtin=sound`, shortcut `apps/sound.desktop`, on the home screen after Settings):

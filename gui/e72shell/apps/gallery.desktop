@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gallery
+Comment=photos and videos from the camera (/card/Images, /card/Videos)
+Exec=e72shell --gallery
+Icon=image
+X-E72-Trackpad=arrows
+Categories=Graphics;
