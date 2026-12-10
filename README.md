@@ -83,7 +83,8 @@ or an `Image` with Wi-Fi firmware built in.
 | Battery: level, USB charging, charge limit | ✅ |
 | CPU frequency 192 / 450 / 597 MHz at run time, per shortcut | ✅ |
 | Sensors: accelerometer, compass, ambient light | ✅ values readable (IIO); not used by apps yet |
-| Camera: photos up to 5 Mpix, VGA video (Motion JPEG), autofocus, LED flash, image settings (`e72shell --camera`) | 🔶 works; the camera's kernel modules and the app go to the SD card by hand for now; no front camera yet |
+| Camera: photos up to 5 Mpix, video up to VGA (Motion JPEG; 320x240 at 21 fps in good light), autofocus, LED flash, image settings (`e72shell --camera`) | 🔶 works; the camera's kernel modules and the app go to the SD card by hand for now; no front camera yet |
+| Gallery: photos and videos by day, four views, zoom, playback, delete (`e72shell --gallery`) | ✅ |
 | Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
 | Bluetooth, GPS, FM radio | ❌ |
 | GSM / 3G mode switch | ❌ only from Symbian |
