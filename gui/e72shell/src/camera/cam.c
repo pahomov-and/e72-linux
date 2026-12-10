@@ -27,11 +27,19 @@
 #include <unistd.h>
 
 #define BLACK 64		/* sensor black level, 10-bit (CCDC DCSUB) */
-#define SENSOR_ROWS 1960	/* frame length = rows + vertical blanking */
+#define SENSOR_ROWS 1960	/* the rows of a full frame; frame length = rows read + vertical blanking */
+#define VIEW_ROWS 980		/* the viewfinder mode's frame: 1960 rows scaled 1/2, or binned only these are read */
 #define SENSOR_COLS 2608	/* line length = columns + horizontal blanking, pixel clocks */
 #define PIXEL_RATE 57.6e6	/* the sensor's pixel clock (ccs pixel_rate) */
+/* the viewfinder mode read with the sensor's analogue 2x2 binning (Symbian's viewfinder and video mode) instead of
+ * the whole array scaled 1/2: the ccs quirk does that at each stream start while this parameter is on. The same
+ * 1296x976 frame, but 980 rows read at the same line time: frames twice as fast, exposure within them. */
+#define BIN_PARAM "/sys/module/ccs/parameters/e72_binning"
+#define BIN_SENS 1.0		/* binned / full brightness at the same exposure and gain; to be measured */
 #define VB_MIN 14
 #define FRAME_MAX_S 0.4		/* the longest viewfinder frame in the dark (2.5 fps) */
+#define VIDEO_FRAME_MAX_S 0.1	/* the same for smooth video (cam_video_smooth): at least 10 fps */
+#define DG_MAX (1023 / 256.0)	/* the preview's digital gain (U10Q8): what smooth video adds in the dark */
 #define GAIN_MIN 32		/* analogue gain x1 */
 #define GAIN_MAX 512		/* x16 */
 #define AE_TARGET 110		/* mean Y (full range) at 0 EV */
@@ -71,8 +79,11 @@ struct cam {
 	int prv_w, prv_h;		/* the viewfinder's preview output (the zoom window fits in it) */
 	bool applied;			/* image settings sent to the ISP once */
 	/* sensor timing and exposure */
+	int rows;			/* rows the sensor reads a frame in this stream: 1960, binned 980 */
 	int hb, vb, vb_max, exp, gain;
 	double line_s;
+	double dg;			/* the ISP's digital gain, 1 .. DG_MAX (only smooth video uses it) */
+	bool smooth;			/* smooth video: short frames, then digital gain */
 	/* white balance, settings, statistics */
 	double wb_r, wb_b;
 	cam_image_t img;
@@ -117,7 +128,9 @@ struct cam {
 		uint64_t plan_us;	/* when the plan was made: it goes stale */
 		unsigned hold_n;	/* exposure and colour held until this frame: the viewfinder's exposure put
 					 * back reaches the sensor 1-2 frames late */
-		int exp, gain;		/* the photo's, with the flash */
+		double need;		/* the photo's exposure x gain (s) with the flash in a full frame, whatever
+					 * mode measured it (pf_photo makes it lines and gain for the photo's mode) */
+		bool closeup;		/* a subject so close that the least exposure is still enough */
 		bool use;		/* the next photo with the flash */
 		float lin[256];		/* viewfinder Y -> linear */
 	} pf;
@@ -163,6 +176,9 @@ static void fl_init(cam_t * c);
 static void fl_guard(cam_t * c);
 static void pf_step(cam_t * c, const uint8_t * f);
 static void pf_end(cam_t * c, const char * why);
+static bool exposure_set(cam_t * c, int exp, int gain, int vb);
+static void frame_limits(cam_t * c);
+static void ae_apply(cam_t * c, double total);
 /* the pre-flash: off, measuring without it, waiting for its darker exposure, measuring with it */
 enum { PF_IDLE, PF_AMBIENT, PF_SETTLE, PF_LIT };
 
@@ -232,9 +248,11 @@ static void preview_colour(cam_t * c, enum cam_effect fx) {
 }
 
 /* white balance gains (U8Q5) per Bayer position of GRBG: coef0 Gr, coef1 R, coef2 B, coef3 Gb */
+/* the white balance gains, and the digital gain on all four colours (black is already taken off by the CCDC, so it
+ * acts like a longer exposure) */
 static void preview_wb(cam_t * c, double r, double b) {
-	int ir = (int)lround(r * 32), ib = (int)lround(b * 32);
-	struct omap3isp_prev_wbal wb = {.dgain = 0x100, .coef0 = 0x20, .coef3 = 0x20,
+	int ir = (int)lround(r * 32), ib = (int)lround(b * 32), dg = (int)lround(c->dg * 256);
+	struct omap3isp_prev_wbal wb = {.dgain = (uint16_t)(dg < 256 ? 256 : dg > 1023 ? 1023 : dg), .coef0 = 0x20, .coef3 = 0x20,
 	                                .coef1 = (uint8_t)(ir < 8 ? 8 : ir > 255 ? 255 : ir),
 	                                .coef2 = (uint8_t)(ib < 8 ? 8 : ib > 255 ? 255 : ib)};
 	struct omap3isp_prev_update_config u = {.update = OMAP3ISP_PREV_WB, .flag = OMAP3ISP_PREV_WB, .wbal = &wb};
@@ -417,6 +435,7 @@ cam_t * cam_open(void) {
 	c->ccdc = c->prev = c->sens = c->afd = -1;
 	c->zoom = 1;
 	c->wb_r = 1.6, c->wb_b = 1.2;
+	c->dg = 1;
 	if(mc_open(&c->mc, "/dev/media0")) {
 		snprintf(err, sizeof(err), "no camera: /dev/media0 (camera driver not loaded)");
 		free(c);
@@ -454,7 +473,8 @@ cam_t * cam_open(void) {
 	if(c->hb >= 0 && set_ctrl(c->sens, V4L2_CID_HBLANK, hb_min) == 0) c->hb = hb_min;
 	if(c->hb < 0) c->hb = 2730;
 	c->line_s = (SENSOR_COLS + c->hb) / PIXEL_RATE;
-	c->vb_max = (int)(FRAME_MAX_S / c->line_s) - SENSOR_ROWS;
+	c->rows = SENSOR_ROWS;	/* until the viewfinder starts */
+	frame_limits(c);
 	c->vb = VB_MIN;
 	set_ctrl(c->sens, V4L2_CID_VBLANK, c->vb);
 	c->exp = get_ctrl(c->sens, V4L2_CID_EXPOSURE, NULL, NULL);
@@ -489,11 +509,49 @@ static void view_window(cam_t * c, struct cam_geom * g) {
 	g->crop_h = (int)(VIEW_CROP_H / c->zoom) & ~1;
 }
 
+/* the ccs quirk's switch: written when on >= 0, then read back */
+int cam_binning(int on) {
+	if(on >= 0) {
+		int fd = open(BIN_PARAM, O_WRONLY | O_CLOEXEC);
+		if(fd >= 0) {
+			if(write(fd, on ? "1" : "0", 1) != 1)
+				fprintf(stderr, "camera: %s: %s\n", BIN_PARAM, strerror(errno));
+			close(fd);
+		} else if(errno != ENOENT) {	/* there but not writable (absent: the read below says so) */
+			fprintf(stderr, "camera: %s: %s\n", BIN_PARAM, strerror(errno));
+		}
+	}
+	char b[4] = "";
+	int fd = open(BIN_PARAM, O_RDONLY | O_CLOEXEC);
+	if(fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof(b) - 1);
+	close(fd);
+	return n > 0 && b[0] == 'Y';
+}
+
+/* the light a frame of rows readout rows gives per exposure x gain, a full frame's 1 */
+static double sens(int rows) { return rows < SENSOR_ROWS ? BIN_SENS : 1.0; }
+
+/* the viewfinder stream about to start reads rows rows (binned 980, else 1960): its frame limits, and after a
+ * stream that read another number the light it had, split anew as auto exposure splits it for this frame
+ * (carried as it was, an exposure of up to 1970 lines would keep the binned frame as long as a full one: auto
+ * exposure leaves a right brightness alone). Sent before the stream starts: the sensor must not get an
+ * exposure longer than its frame. */
+static void view_rows(cam_t * c, int rows) {
+	int from = c->rows;
+	c->rows = rows;
+	frame_limits(c);
+	if(rows != from) ae_apply(c, (double)c->exp * c->gain / GAIN_MIN * c->dg * sens(from) / sens(rows));
+}
+
 int cam_view_start(cam_t * c, int w, int h) {
 	struct cam_geom g = {.w = w, .h = h};
 	view_window(c, &g);
 	if(cam_setup(&c->mc, CAM_VIEW, &g, 0)) { snprintf(err, sizeof(err), "camera pipeline: %s", strerror(errno)); return -1; }
 	c->prv_w = g.prv_w, c->prv_h = g.prv_h;
+	/* binned or scaled: the quirk reads the parameter as the stream starts */
+	view_rows(c, cam_binning(-1) > 0 ? VIEW_ROWS : SENSOR_ROWS);
+	c->last_seq = (uint32_t)-1;	/* the ISP numbers a new stream's frames from 0: none of them yet */
 	if(stream_start(&c->vs, g.video, w, h, V4L2_PIX_FMT_UYVY, NBUF)) return -1;
 	if(c->vs.bpl != w * 2 || c->vs.w != w || c->vs.h != h) {
 		snprintf(err, sizeof(err), "viewfinder %dx%d (%d bytes per line), not %dx%d", c->vs.w, c->vs.h, c->vs.bpl, w, h);
@@ -933,12 +991,14 @@ static void af_move(cam_t * c, int pos) {
 }
 
 /* whether the last frame shows the lens at rest: the AF window's top row must have begun its exposure after
- * the move ended. A frame's time is taken when the ISP has finished it (its last row), rows are read a line
- * time apart. A quarter of the exposure may overlap the move: that hardly changes the measure and in dim
- * light (exposure about a frame long) it saves a frame per position. */
+ * the move ended. A frame's time is taken when the ISP has finished it (its last row); the sensor reads its
+ * rows a line time apart, a viewfinder row (of 980) from two of them (the scaler) or, binned, from one. A
+ * quarter of the exposure may overlap the move: that hardly changes the measure and in dim light (exposure
+ * about a frame long) it saves a frame per position. */
 static bool af_frame_still(cam_t * c) {
-	int top = SENSOR_ROWS / 2 - (int)(VIEW_CROP_H * 2 / 6 / c->zoom);	/* the window's first sensor row */
-	double read_us = (double)c->last_us - (SENSOR_ROWS - top) * c->line_s * 1e6;
+	/* the window's first row among the rows the sensor reads */
+	int top = c->rows / 2 - (int)(VIEW_CROP_H / 6 * (c->rows / VIEW_ROWS) / c->zoom);
+	double read_us = (double)c->last_us - (c->rows - top) * c->line_s * 1e6;
 	double exp_us = c->exp * c->line_s * 1e6;
 	return read_us - 0.75 * exp_us >= (double)c->lens_done_us + 2000;
 }
@@ -1109,6 +1169,94 @@ static bool exposure_set(cam_t * c, int exp, int gain, int vb) {
 	return changed;
 }
 
+/* the longest frame auto exposure makes (FRAME_MAX_S, smooth video VIDEO_FRAME_MAX_S), as vertical blanking after
+ * the stream's rows */
+static void frame_limits(cam_t * c) {
+	c->vb_max = (int)((c->smooth ? VIDEO_FRAME_MAX_S : FRAME_MAX_S) / c->line_s) - c->rows;
+	if(c->vb_max < VB_MIN) c->vb_max = VB_MIN;
+}
+
+/* total = lines x gain x digital gain (in lines at x1), split for the stream's rows: exposure first (up to the
+ * frame), then gain, then longer frames (up to vb_max), then, in smooth video, the ISP's digital gain (dg may be
+ * NULL) */
+static void ae_split(cam_t * c, double total, int * exp_, int * gain_, int * vb_, double * dg_) {
+	int gmax = c->img.iso == ISO_AUTO ? GAIN_MAX : c->gain, gmin = c->img.iso == ISO_AUTO ? GAIN_MIN : c->gain;
+	double dg = 1;
+	int lim = c->rows + VB_MIN - 4, vb = VB_MIN, exp, gain = gmin;
+	/* anti-banding: under 50 Hz lights the brightness pulses at 100 Hz; whole 10 ms periods do not band */
+	int step = (int)(0.01 / c->line_s);
+	/* binned, the longest exposure in the shortest frame (990 lines) floors to 840 below: the gain is worked
+	 * out for the 840 sent. For 990 the floor lost 15% of the light, past the dead zone: auto exposure stayed
+	 * dark, its gain often changing every time (autofocus waits for it to settle). A full frame keeps its
+	 * 1970 (1890 sent, 4%) as before */
+	if(c->img.antibanding && c->rows < SENSOR_ROWS && lim >= step) lim = lim / step * step;
+	if(total * GAIN_MIN / gmin <= lim) {
+		exp = (int)(total * GAIN_MIN / gmin);
+	} else if(total <= (double)lim * gmax / GAIN_MIN) {
+		exp = lim;
+		gain = (int)(total / lim * GAIN_MIN);
+	} else {
+		gain = gmax;
+		double e = total * GAIN_MIN / gmax;
+		int emax = c->rows + c->vb_max - 4;
+		if(e > emax) {
+			if(c->smooth) dg = e / emax > DG_MAX ? DG_MAX : e / emax;
+			e = emax;
+		} else if(c->img.antibanding && c->img.iso == ISO_AUTO && e >= step && (int)(e / step) * step < (int)e) {
+			/* the frame grows anyway: up to the next whole 10 ms if it fits, the gain down to match (rounded down
+			 * below, the full gain could not give back what the rounding lost). Auto ISO only: a fixed ISO is
+			 * c->gain itself, lowered here it would become the next step's fixed ISO and drift down */
+			int up = ((int)(e / step) + 1) * step;
+			if(up <= emax) {
+				e = up;
+				gain = (int)lround(total * GAIN_MIN / up);
+			}
+		}
+		exp = (int)e;
+		vb = exp + 4 - c->rows;
+		if(vb < VB_MIN) vb = VB_MIN;
+	}
+	if(c->img.antibanding && exp >= step) exp = exp / step * step;
+	if(exp < 4) exp = 4;
+	/* the light the rounding left out (whole 10 ms periods, whole lines) given back as gain: the analogue gain in
+	 * auto ISO, then smooth video's digital gain. Without it auto exposure stays up to a 10 ms step dark (at 20 ms
+	 * a third): the same rounded exposure comes back every time */
+	if(c->img.iso == ISO_AUTO) {
+		double g = total * GAIN_MIN / exp / dg;
+		if(g > gain) gain = g > gmax ? gmax : (int)lround(g);
+	}
+	if(c->smooth && dg > 1) {
+		double d = total * GAIN_MIN / exp / gain;
+		dg = d < 1 ? 1 : d > DG_MAX ? DG_MAX : d;
+	}
+	gain = gain < GAIN_MIN ? GAIN_MIN : gain > GAIN_MAX ? GAIN_MAX : gain;
+	*exp_ = exp, *gain_ = gain, *vb_ = vb;
+	if(dg_) *dg_ = dg;
+}
+
+/* total (as ae_split) split and sent */
+static void ae_apply(cam_t * c, double total) {
+	int exp, gain, vb;
+	double dg;
+	ae_split(c, total, &exp, &gain, &vb, &dg);
+	if(exposure_set(c, exp, gain, vb)) c->ae_still = 0;
+	if(fabs(dg - c->dg) > 1.0 / 256) {
+		c->dg = dg;
+		preview_wb(c, c->wb_r, c->wb_b);
+		c->ae_still = 0;
+	}
+}
+
+/* a photo's exposure (lines, gain code, blanking) for its frame of c->rows rows from the light of a viewfinder that
+ * read rows_v rows (exp x gain; the ISP's digital gain stays): split as auto exposure splits it for that frame (a
+ * full frame after the binned viewfinder: up to 1970 lines before gain, as the scaled viewfinder had it, not the
+ * binned 840 with more gain), the light the whole 10 ms of anti-banding leave out given back as gain (else up to
+ * 18% darker than the viewfinder showed) */
+static void exposure_carry(cam_t * c, int exp, int gain, int rows_v, int * e, int * g, int * vb) {
+	double total = (double)exp * gain / GAIN_MIN * sens(rows_v) / sens(c->rows);
+	ae_split(c, total, e, g, vb, NULL);	/* it gives the 10 ms rounding's loss back as gain itself (auto ISO) */
+}
+
 void cam_auto(cam_t * c, const uint8_t * f) {
 	int w = c->vs.w, h = c->vs.h;
 	if(!f || w <= 0) return;
@@ -1163,36 +1311,30 @@ void cam_auto(cam_t * c, const uint8_t * f) {
 	double k = pow(target / (my < 1 ? 1 : my), 1.6);
 	if(sat > 0.05 && k > 0.7) k = 0.7;
 	k = k < 0.25 ? 0.25 : k > 4 ? 4 : k;
-	/* total = lines x gain: exposure first (up to the frame), then gain, then longer frames */
-	int gmax = c->img.iso == ISO_AUTO ? GAIN_MAX : c->gain, gmin = c->img.iso == ISO_AUTO ? GAIN_MIN : c->gain;
-	double total = (double)c->exp * c->gain / GAIN_MIN * k;
-	int lim = SENSOR_ROWS + VB_MIN - 4, vb = VB_MIN, exp, gain = gmin;
-	if(total * GAIN_MIN / gmin <= lim) {
-		exp = (int)(total * GAIN_MIN / gmin);
-	} else if(total <= (double)lim * gmax / GAIN_MIN) {
-		exp = lim;
-		gain = (int)(total / lim * GAIN_MIN);
-	} else {
-		gain = gmax;
-		exp = (int)(total * GAIN_MIN / gmax);
-		if(exp > SENSOR_ROWS + c->vb_max - 4) exp = SENSOR_ROWS + c->vb_max - 4;
-		vb = exp + 4 - SENSOR_ROWS;
-		if(vb < VB_MIN) vb = VB_MIN;
-	}
-	/* anti-banding: under 50 Hz lights the brightness pulses at 100 Hz; whole 10 ms periods do not band */
-	int step = (int)(0.01 / c->line_s);
-	if(c->img.antibanding && exp >= step) exp = exp / step * step;
-	if(exp < 4) exp = 4;
-	gain = gain < GAIN_MIN ? GAIN_MIN : gain > GAIN_MAX ? GAIN_MAX : gain;
-	if(exposure_set(c, exp, gain, vb)) c->ae_still = 0;
+	ae_apply(c, (double)c->exp * c->gain / GAIN_MIN * c->dg * k);
+}
+
+/* video in low light: smooth (frames up to VIDEO_FRAME_MAX_S, at least 10 fps, the rest from the ISP's digital gain:
+ * darker and noisier) or bright (frames up to FRAME_MAX_S, down to 2.5 fps). The light stays the same at once: a frame
+ * longer than the new limit becomes digital gain, digital gain becomes a longer frame. */
+void cam_video_smooth(cam_t * c, bool on) {
+	if(!c || c->smooth == on) return;
+	c->smooth = on;
+	frame_limits(c);
+	/* the same light split anew for the new limits, as auto exposure splits it (whole 10 ms, the gain first) */
+	ae_apply(c, (double)c->exp * c->gain / GAIN_MIN * c->dg);
+	c->ae_still = 0;
 }
 
 void cam_state(cam_t * c, cam_state_t * st) {
 	st->exposure_s = c->exp * c->line_s;
-	st->iso = 100 * c->gain / GAIN_MIN;
+	st->iso = (int)lround(100.0 * c->gain / GAIN_MIN * c->dg);
 	st->wb_r = (float)c->wb_r, st->wb_b = (float)c->wb_b;
 	st->fps = c->fps;
 	st->luma = c->luma;
+	st->frame_s = (c->rows + c->vb) * c->line_s;
+	st->rows = c->rows;
+	st->seq = c->last_seq;
 }
 
 /* ---------- the flash: the AS3645A LED driver of the camera module ---------- */
@@ -1207,13 +1349,13 @@ void cam_state(cam_t * c, cam_state_t * st) {
  *   0x05 faults, cleared by the read; bit 3 only says one LED is fitted
  * Symbian leaves it at 320 mA, 40 mA, 500 ms and the external strobe. Here the flash starts over I2C (mode
  * flash with the output on) and the chip ends it at the timeout: the sensor reads a frame row by row in about
- * 94 ms, so the flash lights whole frames, the frame taken is one exposed inside it from its first row to its
- * last. Before such a photo a weak pre-flash on the viewfinder measures how much the flash adds; that sets the
- * photo's exposure and gain. */
+ * 94 ms (binned 47), so the flash lights whole frames, the frame taken is one exposed inside it from its first
+ * row to its last. Before such a photo a weak pre-flash on the viewfinder measures how much the flash adds;
+ * that sets the photo's exposure and gain. */
 #define FL_ADDR 0x30
 #define FL_MA 320		/* the photo's flash: Nokia's current (one LED could take 500) */
 #define FL_PRE_MA 200		/* the pre-flash: the lowest flash current */
-#define FL_PRE_MS 350		/* the pre-flash's timeout: about 3.5 viewfinder frames */
+#define FL_PRE_MS 350		/* the pre-flash's timeout: about 3.5 viewfinder frames (7 binned) */
 #define FL_SHOT_MS 350		/* the photo's flash: the frame after the next one, with room */
 #define FL_TORCH_MA 40		/* the video light (assist mode: no timeout, turned off by the program); Symbian
 				 * leaves 40, the N9's device tree allows 60 for this chip */
@@ -1225,7 +1367,7 @@ void cam_state(cam_t * c, cam_state_t * st) {
 #define FL_WB_B 2.12
 #define FL_EXP_MAX_S 0.033	/* the longest exposure with the flash (shake), longer only past the gain */
 #define FL_AUTO_EG 0.27		/* auto: flash when the scene needs more exposure x gain than this (s x analogue
-				 * gain; 1/15 s at x4) */
+				 * gain; 1/15 s at x4) in a full frame */
 
 static int fl_reg(cam_t * c, uint8_t reg, int val) {	/* val < 0: a read; returns the byte or -1 */
 	uint8_t b[2] = {reg, (uint8_t)val}, v = 0;
@@ -1365,7 +1507,7 @@ bool cam_flash_ready(cam_t * c) { return c->fl_ok && !c->fl_bad; }
 
 bool cam_flash_wanted(cam_t * c) {
 	if(!cam_flash_ready(c) || c->flash == FLASH_OFF) return false;
-	return c->flash == FLASH_ON || c->exp * c->line_s * c->gain / GAIN_MIN > FL_AUTO_EG;
+	return c->flash == FLASH_ON || c->exp * c->line_s * c->gain / GAIN_MIN * sens(c->rows) > FL_AUTO_EG;
 }
 
 void cam_torch(cam_t * c, bool on) {
@@ -1428,22 +1570,9 @@ bool cam_preflash_running(cam_t * c) {
 	return c->pf.state != PF_IDLE;
 }
 
-/* the photo's exposure with the flash: the centre without it (la, at the viewfinder's exposure x gain egv) and with
- * the pre-flash (lp, at the darker egp). The flash lights the whole exposure, so it adds like a steady light: per
- * unit of exposure x gain the scene gives la / egv, the pre-flash (lp - the scene's part) / egp, the photo's
- * flash that times its current over the pre-flash's (a little less: the LED's light per mA falls). */
-static void pf_plan(cam_t * c, double la, double egv, double lp, double egp) {
-	double a = la / egv, fp = lp - a * egp;
-	fp = fp < 0 ? 0 : fp;
-	double f = fp / egp * FL_MA / FL_PRE_MA * 0.9;
-	bool close = lp > 0.7;	/* still saturated 32 times darker: very close, the flash is at least this */
-	uint8_t t[1024];
-	fl_tone(c, t);
-	double target = AE_TARGET * pow(2.0, c->img.ev / 3.0 / 2.2);
-	int x = 0;
-	while(x < 1023 && t[x] < target) x++;
-	double need = (x / 1023.0) / (a + f > 1e-9 ? a + f : 1e-9);	/* exposure x gain for the target */
-	if(close) need = 4 * c->line_s;	/* the least there is */
+/* the photo's exposure with the flash (pf_plan) for a frame of rows readout rows */
+static void pf_photo(cam_t * c, int rows, int * exp, int * gain) {
+	double need = c->pf.closeup ? 4 * c->line_s : c->pf.need / sens(rows);	/* very close: the least there is */
 	double e = FL_EXP_MAX_S, g = need / e, gmax = GAIN_MAX / (double)GAIN_MIN;
 	if(c->img.iso != ISO_AUTO) {		/* a fixed ISO stays: only the exposure */
 		g = (double)c->pf.gain_v / GAIN_MIN;
@@ -1454,8 +1583,10 @@ static void pf_plan(cam_t * c, double la, double egv, double lp, double egp) {
 		g = gmax;
 		e = need / g;
 	}
-	/* at most 1880 lines (89 ms): the frame kept must begin after the flash goes on (grab_flash) */
-	int lim = 1880, lines = (int)(e / c->line_s + 0.5), step = (int)(0.01 / c->line_s);
+	/* the frame kept must begin after the flash goes on (grab_flash): the frame after the next one (frames of
+	 * rows + VB_MIN lines) begins its exposure rows + 2 VB_MIN - lines after the first one ended, 108 lines
+	 * (5 ms) are left for the flash to light. At most 1880 lines (89 ms) in a full frame, 900 binned. */
+	int lim = rows + 2 * VB_MIN - 108, lines = (int)(e / c->line_s + 0.5), step = (int)(0.01 / c->line_s);
 	lines = lines < 4 ? 4 : lines > lim ? lim : lines;
 	if(c->img.antibanding && c->img.iso == ISO_AUTO && lines >= step && g < gmax) {
 		/* whole 10 ms under 50 Hz lamps, as the viewfinder's (the lamps' part of the light would band) */
@@ -1463,24 +1594,48 @@ static void pf_plan(cam_t * c, double la, double egv, double lp, double egp) {
 		g = g * lines / r > gmax ? gmax : g * lines / r;
 		lines = r;
 	}
-	c->pf.exp = lines;
-	c->pf.gain = (int)(g * GAIN_MIN + 0.5);
+	*exp = lines;
+	*gain = (int)(g * GAIN_MIN + 0.5);
+}
+
+/* the photo's exposure with the flash: the centre without it (la, at the viewfinder's exposure x gain egv) and with
+ * the pre-flash (lp, at the darker egp). The flash lights the whole exposure, so it adds like a steady light: per
+ * unit of exposure x gain the scene gives la / egv, the pre-flash (lp - the scene's part) / egp, the photo's
+ * flash that times its current over the pre-flash's (a little less: the LED's light per mA falls). The plan is
+ * the exposure x gain the target needs in a full frame (measured in the viewfinder's mode, which may change
+ * before the photo); the photo's mode is known only at cam_photo. */
+static void pf_plan(cam_t * c, double la, double egv, double lp, double egp) {
+	double a = la / egv, fp = lp - a * egp;
+	fp = fp < 0 ? 0 : fp;
+	double f = fp / egp * FL_MA / FL_PRE_MA * 0.9;
+	bool close = lp > 0.7;	/* still saturated 32 times darker: very close, the flash is at least this */
+	uint8_t t[1024];
+	fl_tone(c, t);
+	double target = AE_TARGET * pow(2.0, c->img.ev / 3.0 / 2.2);
+	int x = 0;
+	while(x < 1023 && t[x] < target) x++;
+	/* exposure x gain for the target, in this mode, then in a full frame */
+	c->pf.need = (x / 1023.0) / (a + f > 1e-9 ? a + f : 1e-9) * sens(c->rows);
+	c->pf.closeup = close;
 	c->pf.share = (float)(close ? 1 : a + f > 0 ? f / (a + f) : 0);
 	c->pf.use = true;
 	c->pf.plan_us = now_us();
+	int e, g;
+	pf_photo(c, SENSOR_ROWS, &e, &g);	/* logged for a full frame */
 	fprintf(stderr, "camera: pre-flash: centre %.4f at %.1f ms x%.1f, lit %.4f at %.2f ms x%.1f: the flash gives %.1f "
-	        "times the scene's light; photo %.2f ms x%.1f%s\n", la, egv / ((double)c->pf.gain_v / GAIN_MIN) * 1e3,
-	        (double)c->pf.gain_v / GAIN_MIN, lp, egp / ((double)c->gain / GAIN_MIN) * 1e3, (double)c->gain / GAIN_MIN,
-	        a > 0 ? f / a : 0.0, c->pf.exp * c->line_s * 1e3, (double)c->pf.gain / GAIN_MIN,
+	        "times the scene's light; full-frame photo %.2f ms x%.1f%s\n", la,
+	        egv / ((double)c->pf.gain_v / GAIN_MIN) * 1e3, (double)c->pf.gain_v / GAIN_MIN, lp,
+	        egp / ((double)c->gain / GAIN_MIN) * 1e3, (double)c->gain / GAIN_MIN, a > 0 ? f / a : 0.0,
+	        e * c->line_s * 1e3, (double)g / GAIN_MIN,
 	        close ? " (very close: the least exposure)" : fp < 0.002 ? " (the flash hardly reaches the subject)" : "");
 }
 
 /* the exposure for a pre-flash measurement: e lines x gain code g; frames begun a frame after now have it */
 static void pf_expose(cam_t * c, int e, int g) {
 	double lt = c->line_s * 1e6;
-	int vb = c->vb, lim = SENSOR_ROWS + VB_MIN - 4;
+	int vb = c->vb, lim = c->rows + VB_MIN - 4;
 	exposure_set(c, e < 4 ? 4 : e > lim ? lim : e, g, VB_MIN);
-	c->pf.settled_us = now_us() + (uint64_t)((SENSOR_ROWS + vb) * lt) + 2000;
+	c->pf.settled_us = now_us() + (uint64_t)((c->rows + vb) * lt) + 2000;
 	c->pf.state = PF_SETTLE;
 }
 
@@ -1515,21 +1670,22 @@ static void pf_step(cam_t * c, const uint8_t * f) {
 		c->pf.exp_v = c->exp, c->pf.gain_v = c->gain, c->pf.vb_v = c->vb;
 		c->pf.again = false;
 		double eg = (double)c->exp * c->gain / 32;	/* lines x gain code, 32 times less */
-		int lim = SENSOR_ROWS + VB_MIN - 4, e = (int)(eg / GAIN_MIN), g = GAIN_MIN;
+		int lim = c->rows + VB_MIN - 4, e = (int)(eg / GAIN_MIN), g = GAIN_MIN;
 		if(e > lim) e = lim, g = (int)(eg / lim + 0.5);
 		pf_expose(c, e, g);
 		return;
 	}
 	if(c->pf.state == PF_SETTLE) {
 		/* a frame begun after the sensor took the darker exposure: it takes it at the next frame start */
-		if((double)c->last_us - SENSOR_ROWS * lt - c->exp * lt < (double)c->pf.settled_us) return;
+		if((double)c->last_us - c->rows * lt - c->exp * lt < (double)c->pf.settled_us) return;
 		if(fl_fire(c, FL_PRE_MA, FL_PRE_MS, false) == 0) c->pf.state = PF_LIT;	/* or still resting: next frame */
 		return;
 	}
-	/* a frame whose measured rows (the middle half) were exposed inside the pre-flash */
-	double rows = SENSOR_ROWS / 2.0 * (1 + 0.5 / c->zoom), top = SENSOR_ROWS / 2.0 * (1 - 0.5 / c->zoom);
-	double read_end = (double)c->last_us - (SENSOR_ROWS - rows) * lt;
-	double exp_start = (double)c->last_us - (SENSOR_ROWS - top) * lt - c->exp * lt;
+	/* a frame whose measured rows (the middle half) were exposed inside the pre-flash: the same share of the rows
+	 * the sensor reads in either mode */
+	double last = c->rows / 2.0 * (1 + 0.5 / c->zoom), top = c->rows / 2.0 * (1 - 0.5 / c->zoom);
+	double read_end = (double)c->last_us - (c->rows - last) * lt;
+	double exp_start = (double)c->last_us - (c->rows - top) * lt - c->exp * lt;
 	if(exp_start < (double)c->fl_on_us + 3000) return;	/* lit only in part: the next one */
 	if(read_end > (double)c->fl_out_us - 3000) {		/* the pre-flash ended first */
 		fl_check(c);
@@ -1578,7 +1734,7 @@ static int grab_flash(cam_t * c, struct stream * s, uint8_t * to) {
 				snprintf(err, sizeof(err), "the flash did not fire");
 				return -1;
 			}
-		} else if(ok && t - SENSOR_ROWS * row_us - exp_us >= (double)c->fl_on_us + 2000) {
+		} else if(ok && t - c->rows * row_us - exp_us >= (double)c->fl_on_us + 2000) {	/* the photo's rows */
 			lit = t <= (double)c->fl_out_us - 2000;
 			keep = true;
 			if(!lit) fprintf(stderr, "camera: the flash ended before the frame did\n");
@@ -1595,7 +1751,7 @@ static int grab_flash(cam_t * c, struct stream * s, uint8_t * to) {
 
 int cam_photo(cam_t * c, int w, int h, bool raw, cam_photo_t * job) {
 	struct stream s;
-	int vw = c->vs.w, vh = c->vs.h, rc = -1;
+	int vw = c->vs.w, vh = c->vs.h, rows_v = c->rows, rc = -1;
 	bool restart = c->vs.fd >= 0;
 	memset(job, 0, sizeof(*job));
 	/* with the flash: the exposure the pre-flash planned, if the LED has rested since the last photo */
@@ -1605,21 +1761,17 @@ int cam_photo(cam_t * c, int w, int h, bool raw, cam_photo_t * job) {
 	double wbr0 = c->wb_r, wbb0 = c->wb_b;
 	c->pf.use = false;
 	stream_stop(&c->vs);
-	if(flash) {
-		exposure_set(c, c->pf.exp, c->pf.gain, VB_MIN);
-		/* auto white balance: the flash's own by its share of the photo's light */
-		if(c->img.wb == WB_AUTO) {
-			double s = c->pf.share;
-			c->wb_r = pow(wbr0, 1 - s) * pow(FL_WB_R, s);
-			c->wb_b = pow(wbb0, 1 - s) * pow(FL_WB_B, s);
-			preview_wb(c, c->wb_r, c->wb_b);
-		}
+	/* auto white balance with the flash: the flash's own by its share of the photo's light */
+	if(flash && c->img.wb == WB_AUTO) {
+		double s = c->pf.share;
+		c->wb_r = pow(wbr0, 1 - s) * pow(FL_WB_R, s);
+		c->wb_b = pow(wbb0, 1 - s) * pow(FL_WB_B, s);
+		preview_wb(c, c->wb_r, c->wb_b);
 	}
-	cam_state(c, &job->st);
 	job->img = c->img;
 	job->flash = c->flash == FLASH_OFF ? 0x10 : c->flash == FLASH_AUTO ? 0x18 : 0x08;	/* Exif: the mode */
 	if(!c->fl_ok) job->flash = 0x20;	/* no flash */
-	/* sizes the scaled sensor mode covers come from it (faster, and the resizer can only shrink 4:1, so
+	/* sizes the viewfinder's sensor mode covers come from it (faster, and the resizer can only shrink 4:1, so
 	 * small sizes cannot come from the full frame); larger ones from the full sensor through the ISP, or
 	 * as raw when the large buffer cannot be had */
 	for(int attempt = raw ? 1 : 0; attempt < 2 && rc; attempt++) {
@@ -1631,6 +1783,20 @@ int cam_photo(cam_t * c, int w, int h, bool raw, cam_photo_t * job) {
 			g.crop_w = (int)(2588 / c->zoom) & ~1;
 			g.crop_h = (int)(1941 / c->zoom) & ~1;
 		}
+		/* the rows the photo's stream reads: a full frame 1960; the viewfinder's mode binned as the quirk reads
+		 * the parameter at this stream's start (it may have changed since the viewfinder's). The exposure: the
+		 * flash's plan, or the viewfinder's when the stream reads as many rows, else its light split anew */
+		int rows = mode == CAM_VIEW && cam_binning(-1) > 0 ? VIEW_ROWS : SENSOR_ROWS, e = exp0, gn = gain0, vb = vb0;
+		c->rows = rows;
+		frame_limits(c);
+		if(flash) {
+			pf_photo(c, rows, &e, &gn);
+			vb = VB_MIN;
+		} else if(rows != rows_v) {
+			exposure_carry(c, exp0, gain0, rows_v, &e, &gn, &vb);
+		}
+		exposure_set(c, e, gn, vb);
+		cam_state(c, &job->st);
 		if(r) ccdc_black(c, 0);	/* 8-bit data into the CCDC: the 10-bit black level would cut a quarter */
 		if(cam_setup(&c->mc, mode, &g, 0) == 0 &&
 		   stream_start(&s, g.video, g.out_w, g.out_h, r ? V4L2_PIX_FMT_SGRBG8 : V4L2_PIX_FMT_UYVY, 1) == 0) {
@@ -1649,13 +1815,14 @@ int cam_photo(cam_t * c, int w, int h, bool raw, cam_photo_t * job) {
 		}
 		if(r) ccdc_black(c, BLACK);
 	}
-	if(flash) {
-		fl_check(c);
-		exposure_set(c, exp0, gain0, vb0);
-		if(c->wb_r != wbr0 || c->wb_b != wbb0) {
-			c->wb_r = wbr0, c->wb_b = wbb0;
-			preview_wb(c, wbr0, wbb0);
-		}
+	if(flash) fl_check(c);
+	/* the viewfinder's exposure and colour back (nothing to send when the photo kept them) */
+	c->rows = rows_v;
+	frame_limits(c);
+	exposure_set(c, exp0, gain0, vb0);
+	if(c->wb_r != wbr0 || c->wb_b != wbb0) {
+		c->wb_r = wbr0, c->wb_b = wbb0;
+		preview_wb(c, wbr0, wbb0);
 	}
 	if(restart && cam_view_start(c, vw, vh)) rc = -1;
 	return rc;

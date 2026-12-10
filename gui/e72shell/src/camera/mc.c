@@ -34,7 +34,8 @@ static void node_of(uint32_t major, uint32_t minor, char *out, size_t len)
 		return;
 	link[n] = 0;
 	const char *base = strrchr(link, '/');
-	snprintf(out, len, "/dev/%s", base ? base + 1 : link);
+	if(snprintf(out, len, "/dev/%s", base ? base + 1 : link) >= (int)len)
+		out[0] = 0;	/* a name too long for the table: no node rather than a wrong one */
 }
 
 int mc_open(struct mc *m, const char *dev)
@@ -192,7 +193,9 @@ int cam_setup(struct mc *m, enum cam_mode mode, struct cam_geom *g, int verbose)
 		   mc_link(m, rsz, 1, "OMAP3 ISP resizer output", 0, 1)) {
 		FAIL("preview/resizer links");
 	}
-	/* sensor: the whole pixel array; the scaler halves it for the viewfinder */
+	/* sensor: the whole pixel array; the scaler halves it for the viewfinder. The ccs quirk recognises exactly
+	 * this (the whole array, the scaler at 1/2 both ways) and, while its e72_binning is on, has the sensor bin
+	 * 2x2 instead: the same frame, half the rows read (cam.c) */
 	int w = SW, h = SH, x = 0, y = 0;
 	if(mc_fmt(m, pa, 0, RAW10, &w, &h))
 		FAIL("pixel array format");

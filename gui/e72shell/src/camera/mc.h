@@ -23,7 +23,8 @@ struct mc {
 };
 
 enum cam_mode {
-	CAM_VIEW,	/* sensor scaler 1/2 -> CCDC VP -> preview -> resizer, small UYVY (viewfinder, video) */
+	CAM_VIEW,	/* sensor scaler 1/2 (or its 2x2 binning) -> CCDC VP -> preview -> resizer, small UYVY
+			 * (viewfinder, video) */
 	CAM_PHOTO_ISP,	/* full sensor -> CCDC VP -> preview -> resizer, large UYVY (photo through the ISP) */
 	CAM_PHOTO_RAW,	/* full sensor -> CCDC memory, 8-bit raw SGRBG8 2608x1960 (photo on the CPU) */
 };

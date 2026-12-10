@@ -2,7 +2,8 @@
 /* The camera core of `e72shell --camera`: the E72 main camera (SMIA sensor, ccs driver) through the OMAP3-type
  * ISP of the RapuYama SoC (omap3isp driver), without LVGL. The screen (camera.c) only calls these.
  *
- *   viewfinder   sensor scaler 1/2 (1296x976) -> CCP2 -> CCDC video port -> preview -> resizer -> UYVY
+ *   viewfinder   sensor scaler 1/2 (1296x976) -> CCP2 -> CCDC video port -> preview -> resizer -> UYVY; or the
+ *                same frame from the sensor's own 2x2 binning (980 rows read, not 1960: about 21 fps, not 10.7)
  *   ISP photo    the full sensor (2608x1960) through the same chain, up to 2560x1920 (one buffer from the ISP's
  *                CMA area; 5 Mpixel UYVY is 10 MB)
  *   raw photo    the full sensor as 8-bit Bayer (ISP lane shifter), colour on the CPU (raw.c): the fallback
@@ -52,6 +53,12 @@ int cam_view_fd(cam_t * c);		/* poll() it; -1 when stopped */
 const uint8_t * cam_view_frame(cam_t * c, uint64_t * t_us);
 int cam_view_w(cam_t * c);
 int cam_view_h(cam_t * c);
+/* the viewfinder mode read with the sensor's 2x2 binning (Symbian's viewfinder and video mode) instead of the
+ * whole array scaled 1/2: the ccs module's e72_binning, read as each stream in that mode starts (cam_view_start,
+ * photos up to 1280x960 in cam_photo). on: 1 or 0 sets it (the
+ * sensor takes it when the viewfinder starts again), -1 only asks. Whether it is on; -1: no such parameter
+ * (a ccs without it: never binned). */
+int cam_binning(int on);
 
 /* focus: the lens step drive of the camera module (Sharp variant: sensor registers 0x3130..0x3146, the way
  * Symbian's DCamLensCtrlCarpShp drives it). Position 0 = the far end stop (beyond infinity; infinity is near
@@ -102,6 +109,9 @@ float cam_zoom_get(cam_t * c);
 
 /* image settings: applied at once (the viewfinder shows them) */
 void cam_set_image(cam_t * c, const cam_image_t * s);
+/* video in low light: true = smooth (frames up to 0.1 s, then the ISP's digital gain up to x4: at least 10 fps,
+ * darker and noisier), false = bright (frames up to 0.4 s, down to 2.5 fps; photos always use this) */
+void cam_video_smooth(cam_t * c, bool on);
 /* the tone curve for a setting: 10-bit linear -> 8-bit, as the ISP's gamma table (photos made on the CPU use
  * it too, so both paths look the same) */
 void cam_tone_curve(const cam_image_t * s, uint8_t out[1024]);
@@ -110,10 +120,13 @@ void cam_auto(cam_t * c, const uint8_t * uyvy);
 /* what the picture is taken with now (for the screen and Exif) */
 typedef struct {
 	double exposure_s;
-	int iso;		/* 100 x analogue gain */
+	int iso;		/* 100 x analogue gain x the ISP's digital gain */
 	float wb_r, wb_b;	/* white balance gains (green = 1) */
 	float fps;		/* the sensor's frame rate now */
 	float luma;		/* mean Y of the last viewfinder frame, 0..255 */
+	double frame_s;		/* the sensor's frame period now (rows + vertical blanking) */
+	int rows;		/* the rows it reads a frame: 1960, binned 980 */
+	uint32_t seq;		/* the last viewfinder frame's number (gaps: frames nobody took) */
 } cam_state_t;
 void cam_state(cam_t * c, cam_state_t * st);
 
