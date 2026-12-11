@@ -546,8 +546,11 @@ routes by car (fastest, shortest), bicycle or on foot. Silent: spoken turns only
   for a new position only when the vehicle moved 6 px on the screen or turned 10° (the map following the course):
   a whole map takes ~0.8 s here, and a vehicle standing still kept the processor 80 % busy (now ~1.5 %); `0005`
   the speech command through fork (musl does not define `_POSIX_C_SOURCE`: it ran through a blocking `system()`);
-  `0006` a search starts 0.5 s after the last key, not with every key (each one goes through thousands of towns
-  or streets: the letters lagged); `0007` an arrow moves the map by a quarter of the screen (it was half).
+  `0006` a search starts 1 s after the last key, not with every key (a street search first reads the town's part
+  of the map, ~1 s in which no key gets through: the letters lagged); `0007` an arrow moves the map by a quarter of
+  the screen (it was half); `0008` the results are drawn once per 150 ms of searching, not after each one (Navit
+  drew the whole menu per result, slower as the list grew: 105 house numbers took 9.9 s, 8.3 s of it drawing;
+  now ~2 s).
 - **For the small screen:** `autozoom_min="24"` (standing or walking a few blocks; Navit's 7 drew a street 100 px
   wide); the route is a blue line on top of the streets, narrower than they are (3–20 px, 40 and 64 at the two
   closest orders; Navit drew it under the streets as a band up to 530 px wide, and narrowed to a street's width

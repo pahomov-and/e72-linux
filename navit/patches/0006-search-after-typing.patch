@@ -9,7 +9,7 @@
 + * all the towns or streets of the country (thousands in a 600 MHz phone's maps, a second or more): with one per
 + * key the letters lagged behind the typing. The text shows at once; the results come after the pause.
 + */
-+#define E72_SEARCH_DELAY 500
++#define E72_SEARCH_DELAY 1000
 +static struct event_timeout *e72_search_to;
 +static struct callback *e72_search_cb;
 +static struct gui_priv *e72_search_this;

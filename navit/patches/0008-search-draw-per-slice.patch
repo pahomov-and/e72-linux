@@ -1,0 +1,89 @@
+--- a/navit/gui/internal/gui_internal_search.c
++++ b/navit/gui/internal/gui_internal_search.c
+@@ -1,3 +1,4 @@
++#include <time.h>
+ #include <glib.h>
+ #include <stdlib.h>
+ #include "config.h"
+@@ -356,7 +357,8 @@
+  */
+ char possible_keys_incremental_search[256]="";
+ 
+-static void gui_internal_search_idle(struct gui_priv *this, char *wm_name, struct widget *search_list, void *param) {
++/* one result into the list, not drawn: 1, or 0 when there are no more */
++static int e72_search_idle_one(struct gui_priv *this, char *wm_name, struct widget *search_list, void *param) {
+     char *result_main_label=NULL,*result_sublabel=NULL,*item_name=NULL, *widget_name=NULL, *search_text;
+     struct search_list_result *res;
+     struct item *item=NULL;
+@@ -364,11 +366,8 @@
+     struct widget *menu, *resultlist_row, *resultlist_entry;
+ 
+     res=search_list_get_result(this->sl);
+-    if (!res) {
+-        gui_internal_search_idle_end(this);
+-        gui_internal_highlight_possible_keys(this, possible_keys_incremental_search);
+-        return;
+-    }
++    if (!res)
++        return 0;
+ 
+     if (! strcmp(wm_name,"Country")) {
+         item_name=res->country->name;
+@@ -392,7 +391,7 @@
+     }
+     if(!item_name) {
+         dbg(lvl_error, "Skipping nameless item in search (search type: %s). Please report this as a bug.", wm_name);
+-        return;
++        return 1;
+     }
+ 
+     if(!widget_name)
+@@ -417,13 +416,44 @@
+     resultlist_entry=gui_internal_create_resultlist_entry(
+                          this, res, result_main_label, result_sublabel, param, widget_name, item);
+     gui_internal_widget_append(resultlist_row, resultlist_entry);
+-    gui_internal_widget_pack(this, search_list);
+-    graphics_draw_mode(this->gra, draw_mode_begin);
+-    gui_internal_widget_render(this, menu);
+-    graphics_draw_mode(this->gra, draw_mode_end);
+ 
+     g_free(result_main_label);
+     g_free(result_sublabel);
++    return 1;
++}
++
++/*
++ * e72-linux: the results of one idle call go on the screen together. Navit drew the whole menu after every result,
++ * and that grows with the list: 105 house numbers took 9.9 s on the E72, 8.3 s of it drawing. An idle call now takes
++ * results for up to E72_SEARCH_SLICE ms and draws once; keys are read between the calls (a key ends the search).
++ */
++#define E72_SEARCH_SLICE 150
++static long e72_ms(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * 1000L + t.tv_nsec / 1000000;
++}
++
++static void gui_internal_search_idle(struct gui_priv *this, char *wm_name, struct widget *search_list, void *param) {
++    long start=e72_ms();
++    int more, n=0;
++
++    while ((more=e72_search_idle_one(this, wm_name, search_list, param))) {
++        n++;
++        if (e72_ms() - start >= E72_SEARCH_SLICE)
++            break;
++    }
++    if (n) {
++        struct widget *menu=g_list_last(this->root.children)->data;
++        gui_internal_widget_pack(this, search_list);
++        graphics_draw_mode(this->gra, draw_mode_begin);
++        gui_internal_widget_render(this, menu);
++        graphics_draw_mode(this->gra, draw_mode_end);
++    }
++    if (!more) {
++        gui_internal_search_idle_end(this);
++        gui_internal_highlight_possible_keys(this, possible_keys_incremental_search);
++    }
+ }
+ 
+ static void gui_internal_search_idle_start(struct gui_priv *this, char *wm_name, struct widget *search_list,
