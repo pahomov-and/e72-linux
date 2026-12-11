@@ -8,8 +8,8 @@
  * shows a toast, wakes the screen and buzzes (not in a call).
  * Calls (phone.c): a green handset during a call, an orange one with the count of missed calls not seen
  * yet (a rise shows a toast).
- * GPS (gps.c) while it is on: dim = no position yet, green = a position, orange = the receiver does not
- * answer. */
+ * Location (gps.c) while it is on: green = GPS, blue = Wi-Fi or online, orange = the cell, an estimate
+ * from the last GPS fix, or a receiver that does not answer; dim = no position yet. */
 #include "shell.h"
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -75,7 +75,7 @@ static void update_slow(lv_timer_t * t) {
 	/* battery: every second (update_battery), so a plugged cable shows at once */
 	int gi = gps_indicator();
 	lv_obj_set_hidden(gps_l, gi < 0);
-	if(gi >= 0) lv_obj_set_style_text_color(gps_l, gi == 1 ? C_OK : gi == 2 ? C_WARN : C_DIM, 0);
+	if(gi >= 0) lv_obj_set_style_text_color(gps_l, gi == 1 ? C_OK : gi == 3 ? C_ACCENT : gi == 2 || gi == 4 ? C_WARN : C_DIM, 0);
 	/* cellular (only while the modem runtime exists): 4 bars by signal %, 2G/3G or x */
 	int sig = 0, gen = 0, c = cell_poll(&sig, &gen);
 	sim_lost_ask();

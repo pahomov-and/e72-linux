@@ -12,9 +12,9 @@
  * (utils/e72-gprsd.c) re-reads it on SIGHUP and connects by itself once the modem is registered. Its
  * state (/run/e72-gprsd.state) is shown next to the switch.
  *
- * GPS: on/off and the report interval (gps.c: /etc/e72-gps.conf, the service e72-gps -d), its state next
- * to the switch, the GPS screen, and the position from the network (/etc/e72-cellpos.conf: the cell database
- * on the card, BeaconDB online). */
+ * GPS and location (gps.c: /etc/e72-location.conf, the service e72-gps -d): location, the GPS receiver, Wi-Fi /
+ * cell / online positioning, the report interval, the GPS screen, the OpenCellID token (a text field, as the
+ * APN) and its site in the browser, the cell database download, what the phone learned. */
 #include "shell.h"
 #include <dirent.h>
 #include <errno.h>
@@ -35,7 +35,7 @@
 #define ROWH 22
 #define VIS ((SCR_H - BAR_H - HINT_H - 4) / ROWH)
 
-enum { S_TOP, S_SEC, S_ZONE, S_TIME, S_APN };
+enum { S_TOP, S_SEC, S_ZONE, S_TIME, S_TEXT, S_PICK };
 static int mode, sel, sec;   /* sel: the row in the section (S_SEC) or the section (S_TOP) */
 static int top_sel;
 static bool resume;   /* a row opened another screen: come back into the section */
@@ -237,7 +237,7 @@ static void lights_apply(void) {
 #define MCONF "/etc/e72-mobile.conf"
 #define GPRSD "/usr/bin/e72-gprsd"
 static bool data_on = true, radio_on = true;
-static char apn[64] = "internet", apn_ed[64];
+static char apn[64] = "internet";
 
 static bool apn_char(uint32_t c) {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
@@ -397,13 +397,85 @@ static void v_data(char * b, size_t n) {
 }
 static void c_data(int d) { (void)d; data_on = !data_on; mobile_apply(); }
 static void v_apn(char * b, size_t n) { snprintf(b, n, "%s", apn); }
-static void apn_put(const char * u) {
-	size_t n = strlen(apn_ed);
-	if(!u[1] && apn_char((uint32_t)(unsigned char)u[0]) && n + 1 < sizeof(apn_ed)) { apn_ed[n] = u[0]; apn_ed[n + 1] = 0; }
+/* a text field (the APN, the OpenCellID token): the prompt, the characters it takes, what Enter does */
+typedef struct { const char * prompt; const char * value; bool (*ok)(uint32_t c); bool (*apply)(const char * v); size_t max; } tfield_t;
+static const tfield_t * tf;
+static char tf_ed[96];
+static void tf_put(const char * u) {
+	size_t n = strlen(tf_ed);
+	if(!u[1] && tf->ok((uint32_t)(unsigned char)u[0]) && n + 1 < tf->max && n + 1 < sizeof(tf_ed)) { tf_ed[n] = u[0]; tf_ed[n + 1] = 0; }
 }
-static void apn_back(void) { size_t n = strlen(apn_ed); if(n) apn_ed[n - 1] = 0; }
-static const input_field_t apn_field = {apn_put, apn_back, true};
-static void e_apn(void) { snprintf(apn_ed, sizeof(apn_ed), "%s", apn); mode = S_APN; }
+static void tf_back(void) { size_t n = strlen(tf_ed); if(n) tf_ed[n - 1] = 0; }
+static const input_field_t tf_field = {tf_put, tf_back, true};
+static void tf_open(const tfield_t * t) { tf = t; snprintf(tf_ed, sizeof(tf_ed), "%s", t->value); mode = S_TEXT; }
+static bool apn_apply(const char * v) {
+	if(!v[0]) { shell_toast("%s", _("the APN is empty")); return false; }
+	if(strcmp(v, apn)) {
+		snprintf(apn, sizeof(apn), "%s", v);
+		mobile_apply();
+		shell_toast("APN %s%s", apn, data_on ? _("\n(mobile data reconnects)") : "");
+	}
+	return true;
+}
+static const tfield_t apn_tf = {"Access point name (APN) from your operator", apn, apn_char, apn_apply, sizeof(apn)};
+static void e_apn(void) { tf_open(&apn_tf); }
+static bool token_char(uint32_t c);
+static bool token_apply(const char * v);
+static char token_buf[80];
+static const tfield_t token_tf = {"OpenCellID token (opencellid.org: log in, your API token)", token_buf, token_char, token_apply, 64};
+static void e_token(void) { snprintf(token_buf, sizeof(token_buf), "%s", gps_token()); tf_open(&token_tf); }
+
+/* the OpenCellID token from a text file: long to type, easy to drop onto the card. The .txt files (up to 4 KB)
+ * of these folders, newest first; the first run of token characters of 16 or more in the chosen one */
+typedef struct { char path[192]; time_t mtime; } tfile_t;
+static tfile_t tfiles[40];
+static int ntfiles, tfsel;
+static const char * const tdirs[] = {"/card", "/card/Documents", "/card/Download", "/card/Downloads", "/root"};
+static int tfile_cmp(const void * a, const void * b) {
+	time_t x = ((const tfile_t *)a)->mtime, y = ((const tfile_t *)b)->mtime;
+	return x < y ? 1 : x > y ? -1 : 0;
+}
+static void e_tokfile(void) {
+	ntfiles = 0;
+	for(size_t d = 0; d < sizeof(tdirs) / sizeof(tdirs[0]); d++) {
+		DIR * dir = opendir(tdirs[d]);
+		struct dirent * e;
+		while(dir && (e = readdir(dir)) && ntfiles < (int)(sizeof(tfiles) / sizeof(tfiles[0]))) {
+			size_t l = strlen(e->d_name);
+			if(e->d_name[0] == '.' || l < 5 || strcasecmp(e->d_name + l - 4, ".txt")) continue;
+			char p[512];
+			struct stat st;
+			snprintf(p, sizeof(p), "%s/%.255s", tdirs[d], e->d_name);
+			if(strlen(p) >= sizeof(tfiles[0].path) || stat(p, &st) || !S_ISREG(st.st_mode) || st.st_size > 4096) continue;
+			snprintf(tfiles[ntfiles].path, sizeof(tfiles[0].path), "%s", p);
+			tfiles[ntfiles++].mtime = st.st_mtime;
+		}
+		if(dir) closedir(dir);
+	}
+	if(!ntfiles) { shell_toast("%s", _("No .txt file in /card: put the token into one there")); return; }
+	qsort(tfiles, (size_t)ntfiles, sizeof(tfiles[0]), tfile_cmp);
+	tfsel = 0;
+	mode = S_PICK;
+}
+static bool token_from(const char * path, char * out, size_t n) {
+	char b[4097];
+	FILE * f = fopen(path, "r");
+	size_t k = f ? fread(b, 1, sizeof(b) - 1, f) : 0;
+	if(f) fclose(f);
+	b[k] = 0;
+	for(int pass = 0; pass < 2; pass++)   /* OpenCellID's tokens start with "pk.": those first */
+		for(size_t i = 0; i < k;) {
+			size_t j = i;
+			while(j < k && token_char((uint32_t)(unsigned char)b[j])) j++;
+			if(j - i >= 16 && j - i < n && (pass || !strncmp(b + i, "pk.", 3))) {
+				memcpy(out, b + i, j - i);
+				out[j - i] = 0;
+				return true;
+			}
+			i = j + 1;
+		}
+	return false;
+}
 static const srow_t r_net[] = {
 	{LV_SYMBOL_WIFI, "Wi-Fi", v_wifi, c_wifi, NULL},
 	{LV_SYMBOL_LIST, "Wi-Fi networks...", NULL, NULL, e_wifi_nets},
@@ -412,12 +484,29 @@ static const srow_t r_net[] = {
 	{LV_SYMBOL_EDIT, "APN", v_apn, NULL, e_apn},
 };
 
-/* GPS (gps.c): the service e72-gps -d */
+/* GPS and location (gps.c): the service e72-gps -d */
+static void v_loc(char * b, size_t n) {
+	const char * st = gps_loc_enabled() ? gps_summary() : "";
+	snprintf(b, n, "%s%s< %s >", st, st[0] ? "  " : "", gps_loc_enabled() ? _("on") : _("off"));
+}
+static void c_loc(int d) { (void)d; gps_loc_enable(!gps_loc_enabled()); }
 static void v_gps(char * b, size_t n) {
-	const char * st = gps_summary();
+	const char * st = gps_receiver_summary();
 	snprintf(b, n, "%s%s< %s >", st, st[0] ? "  " : "", gps_enabled() ? _("on") : _("off"));
 }
 static void c_gps(int d) { (void)d; gps_enable(!gps_enabled()); }
+static void v_wifipos(char * b, size_t n) { snprintf(b, n, "< %s >", gps_opt(GO_WIFI) ? _("on") : _("off")); }
+static void c_wifipos(int d) { (void)d; gps_opt_set(GO_WIFI, !gps_opt(GO_WIFI)); }
+static void v_cellpos(char * b, size_t n) {
+	int c = gps_netloc_db();
+	char d[32];
+	if(c < 0) snprintf(d, sizeof(d), "%s", _("no database"));
+	else snprintf(d, sizeof(d), _("%d cells"), c);
+	snprintf(b, n, "%s  < %s >", d, gps_opt(GO_CELL) ? _("on") : _("off"));
+}
+static void c_cellpos(int d) { (void)d; gps_opt_set(GO_CELL, !gps_opt(GO_CELL)); }
+static void v_online(char * b, size_t n) { snprintf(b, n, "< %s >", gps_opt(GO_ONLINE) ? _("on") : _("off")); }
+static void c_online(int d) { (void)d; gps_opt_set(GO_ONLINE, !gps_opt(GO_ONLINE)); }
 static const int gint_v[] = {1, 2, 5, 10, 30};
 #define NGINT ((int)(sizeof(gint_v) / sizeof(gint_v[0])))
 static void v_gint(char * b, size_t n) { snprintf(b, n, _("< %d s >"), gps_interval()); }
@@ -427,22 +516,33 @@ static void c_gint(int d) {
 	gps_set_interval(gint_v[clampi(k + d, 0, NGINT - 1)]);
 }
 static void e_gps(void) { resume = true; shell_show(APP_GPS); }
-static void v_netloc(char * b, size_t n) {
-	int c = gps_netloc_db();
-	char d[32];
-	if(c < 0) snprintf(d, sizeof(d), "%s", _("no database"));
-	else snprintf(d, sizeof(d), _("%d cells"), c);
-	snprintf(b, n, "%s  < %s >", d, gps_netloc_enabled() ? _("on") : _("off"));
+static bool token_char(uint32_t c) {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
 }
-static void c_netloc(int d) { (void)d; gps_netloc_set(!gps_netloc_enabled()); }
-static void v_online(char * b, size_t n) { snprintf(b, n, "< %s >", gps_online_enabled() ? _("on") : _("off")); }
-static void c_online(int d) { (void)d; gps_online_set(!gps_online_enabled()); }
+static bool token_apply(const char * v) { gps_set_token(v); return true; }
+static void v_token(char * b, size_t n) { snprintf(b, n, "%s", gps_token()[0] ? _("set") : _("not set")); }
+static void e_token(void);
+static void e_web(void) { gps_web(); }
+static void v_dbupd(char * b, size_t n) { snprintf(b, n, "%s", gps_db_running() ? _("downloading...") : ""); }
+static void e_dbupd(void) { gps_db_update(); }
+static void v_learned(char * b, size_t n) {
+	int c, a;
+	gps_learned(&c, &a);
+	snprintf(b, n, _("cells: %d, Wi-Fi: %d"), c, a);
+}
 static const srow_t r_gps[] = {
-	{LV_SYMBOL_GPS, "GPS", v_gps, c_gps, NULL},
+	{LV_SYMBOL_GPS, "Location", v_loc, c_loc, NULL},
+	{LV_SYMBOL_GPS, "GPS receiver", v_gps, c_gps, NULL},
+	{LV_SYMBOL_WIFI, "Wi-Fi positioning", v_wifipos, c_wifipos, NULL},
+	{LV_SYMBOL_CALL, "Cell positioning", v_cellpos, c_cellpos, NULL},
+	{LV_SYMBOL_UPLOAD, "Online lookup (BeaconDB)", v_online, c_online, NULL},
 	{LV_SYMBOL_REFRESH, "Report interval", v_gint, c_gint, NULL},
 	{LV_SYMBOL_EYE_OPEN, "Position and satellites...", NULL, NULL, e_gps},
-	{LV_SYMBOL_CALL, "Network location", v_netloc, c_netloc, NULL},
-	{LV_SYMBOL_UPLOAD, "Online lookup (BeaconDB, Wi-Fi)", v_online, c_online, NULL},
+	{LV_SYMBOL_EDIT, "OpenCellID token", v_token, NULL, e_token},
+	{LV_SYMBOL_DIRECTORY, "OpenCellID token from a file...", NULL, NULL, e_tokfile},
+	{LV_SYMBOL_HOME, "opencellid.org (browser)...", NULL, NULL, e_web},
+	{LV_SYMBOL_DOWNLOAD, "Update the cell database", v_dbupd, NULL, e_dbupd},
+	{LV_SYMBOL_DRIVE, "Learned by the phone", v_learned, NULL, NULL},
 };
 
 /* display and lights: the /etc/e72-lights.conf options */
@@ -741,7 +841,7 @@ static void s_net(char * b, size_t n) {
 }
 static void s_gps(char * b, size_t n) {
 	const char * st = gps_summary();
-	snprintf(b, n, "%s", !gps_enabled() ? _("off") : st[0] ? st : _("on"));
+	snprintf(b, n, "%s", !gps_loc_enabled() ? _("off") : st[0] ? st : _("on"));
 }
 static void s_disp(char * b, size_t n) { snprintf(b, n, "%s ", _("brightness")); opt_text(&opts[0], b + strlen(b), n - strlen(b)); }
 static void s_input(char * b, size_t n) { if(ofn_present()) snprintf(b, n, "%s %s", _("trackpad"), _(ofn_v[ofn_mode()])); else b[0] = 0; }
@@ -767,7 +867,7 @@ typedef struct { const char * icon, * name; uint32_t hotkey; const srow_t * rows
 #define ROWS(a) a, (int)(sizeof(a) / sizeof(a[0]))
 static const ssec_t secs[] = {
 	{LV_SYMBOL_WIFI, "Network", 'n', ROWS(r_net), s_net},
-	{LV_SYMBOL_GPS, "GPS", 'g', ROWS(r_gps), s_gps},
+	{LV_SYMBOL_GPS, "GPS and location", 'g', ROWS(r_gps), s_gps},
 	{LV_SYMBOL_IMAGE, "Display and lights", 'd', ROWS(r_disp), s_disp},
 	{LV_SYMBOL_CHARGE, "Power", 'p', ROWS(r_power), s_power},
 	{LV_SYMBOL_EDIT, "Input", 'i', ROWS(r_input), s_input},
@@ -798,7 +898,8 @@ static void draw(void) {
 			snprintf(b, sizeof(b), "%s  %s", S->rows[i].icon, _(S->rows[i].label));
 			a[0] = 0;
 			if(S->rows[i].value) S->rows[i].value(a, sizeof(a));
-			row(box, sel == i, b, a[0] ? a : NULL);
+			lv_obj_t * r = row(box, sel == i, b, a[0] ? a : NULL);
+			if(sel == i) lv_obj_scroll_to_view(r, LV_ANIM_OFF);   /* more rows than the screen: GPS */
 		}
 		const srow_t * R = &S->rows[sel];
 		shell_hint(R->change ? _("Left/Right: change (applied at once)   Esc: back") :
@@ -817,19 +918,31 @@ static void draw(void) {
 		if(!nshown) row(box, false, nzones ? _("nothing matches") : _("no tzdata (apk add tzdata)"), NULL);
 		snprintf(b, sizeof(b), LV_SYMBOL_EYE_OPEN " %s_   %d %s", filter, nshown, _("zones   Enter: set  Esc: back"));
 		shell_hint(b);
-	} else if(mode == S_APN) {
+	} else if(mode == S_PICK) {
+		for(int k = 0; k < ntfiles; k++) {
+			struct tm tm;
+			localtime_r(&tfiles[k].mtime, &tm);
+			strftime(a, sizeof(a), "%Y-%m-%d %H:%M", &tm);
+			lv_obj_t * r = row(box, k == tfsel, tfiles[k].path, a);
+			if(k == tfsel) lv_obj_scroll_to_view(r, LV_ANIM_OFF);
+		}
+		shell_hint(_("Enter: read the token from this file   Esc: back"));
+		snprintf(b, sizeof(b), LV_SYMBOL_DIRECTORY " %s", _("OpenCellID token"));
+		status_set_title(b);
+	} else if(mode == S_TEXT) {
 		lv_obj_t * l = lv_label_create(box);
 		lv_obj_set_style_pad_top(l, 30, 0);
 		lv_obj_set_width(l, LV_PCT(100));
 		lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
 		lv_obj_set_style_text_color(l, C_DIM, 0);
-		lv_label_set_text(l, _("Access point name (APN) from your operator"));
+		lv_label_set_text(l, _(tf->prompt));
 		lv_obj_t * v = lv_label_create(box);
-		lv_obj_set_style_text_font(v, font_24, 0);
+		lv_obj_set_style_text_font(v, strlen(tf_ed) > 18 ? font_14 : font_24, 0);
 		lv_obj_set_style_pad_top(v, 10, 0);
 		lv_obj_set_width(v, LV_PCT(100));
+		lv_label_set_long_mode(v, LV_LABEL_LONG_WRAP);
 		lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_CENTER, 0);
-		lv_label_set_text_fmt(v, "%s_", apn_ed);
+		lv_label_set_text_fmt(v, "%s_", tf_ed);
 		shell_hint(_("type: letters, digits . - _   Enter: save   Esc: cancel"));
 	} else {
 		lv_obj_t * l = lv_label_create(box);
@@ -909,23 +1022,30 @@ void settings_key(const kev_t * ev) {
 				if(n + 1 < sizeof(filter)) { filter[n] = (char)ev->code; filter[n + 1] = 0; zsel = 0; zfilter(); }
 			} else return;
 		}
-	} else if(mode == S_APN) {
-		if(input_key(ev, &apn_field)) { draw(); return; }
-		size_t n = strlen(apn_ed);
+	} else if(mode == S_PICK) {
+		char t[80];
 		switch(ev->code) {
-		case LV_KEY_BACKSPACE: case LV_KEY_DEL: if(n) apn_ed[n - 1] = 0; break;
+		case LV_KEY_UP: if(tfsel > 0) tfsel--; break;
+		case LV_KEY_DOWN: if(tfsel + 1 < ntfiles) tfsel++; break;
 		case LV_KEY_ENTER:
-			if(!n) { shell_toast("%s", _("the APN is empty")); break; }
-			if(strcmp(apn_ed, apn)) {
-				snprintf(apn, sizeof(apn), "%s", apn_ed);
-				mobile_apply();
-				shell_toast("APN %s%s", apn, data_on ? _("\n(mobile data reconnects)") : "");
-			}
-			mode = S_SEC;
+			if(token_from(tfiles[tfsel].path, t, sizeof(t))) {
+				gps_set_token(t);
+				shell_toast(_("OpenCellID token read from %s\n(the file can be deleted now)"), tfiles[tfsel].path);
+				mode = S_SEC;
+			} else shell_toast("%s", _("No token in this file\n(16 or more letters, digits . - _)"));
 			break;
 		case LV_KEY_ESC: case K_CLOSE: mode = S_SEC; break;
+		default: return;
+		}
+	} else if(mode == S_TEXT) {
+		if(input_key(ev, &tf_field)) { draw(); return; }
+		size_t n = strlen(tf_ed);
+		switch(ev->code) {
+		case LV_KEY_BACKSPACE: case LV_KEY_DEL: if(n) tf_ed[n - 1] = 0; break;
+		case LV_KEY_ENTER: if(tf->apply(tf_ed)) mode = S_SEC; break;
+		case LV_KEY_ESC: case K_CLOSE: mode = S_SEC; break;
 		default:
-			if(apn_char(ev->code) && n + 1 < sizeof(apn_ed)) { apn_ed[n] = (char)ev->code; apn_ed[n + 1] = 0; }
+			if(tf->ok(ev->code) && n + 1 < tf->max && n + 1 < sizeof(tf_ed)) { tf_ed[n] = (char)ev->code; tf_ed[n + 1] = 0; }
 			else return;
 		}
 	} else {

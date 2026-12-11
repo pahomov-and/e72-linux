@@ -1,0 +1,2 @@
+# E72: HTML mail as text in the terminal (neomutt, /usr/share/e72/neomuttrc)
+text/html; elinks -dump -dump-width 52 -dump-charset utf-8 %s; nametemplate=%s.html; copiousoutput

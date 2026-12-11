@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mail
+Comment=e-mail (neomutt; set up on the first start; Ctrl-B: the links of a message in the browser)
+Exec=e72-mail
+Icon=mail
+Terminal=true
+X-E72-Cwd=/root

@@ -40,17 +40,30 @@
  *                                                                 in the foreground
  * Status lines on stderr: fix or not, satellites, error estimates; no coordinates.
  *
- * Service (-d), for e72shell's GPS screen and Settings:
- *   /etc/e72-gps.conf   GPS=on|off, INTERVAL=<seconds> (1..60); written by e72shell, re-read on SIGHUP
- *                       (off: the session is closed and the service exits; a new interval: a new session)
- *   /run/e72-gps.state  rewritten on every report, 0600 (it holds the position): "state <s>" (no-modem,
- *                       starting, searching, fix, failed), "interval", "session", "sats <in view> <used>",
- *                       "time <ISO 8601 UTC>", "lat", "lon", "eph", "alt", "epv", "speed" (m/s), "course",
- *                       "climb", one "sat <prn> <used> <C/N0> <elevation> <azimuth>" per satellite
- *   /dev/gps0           NMEA for other programs (gpsd -n /dev/gps0)
- *   /run/e72-gps.pid, /run/e72-gps.log (status lines)
- * It waits for the modem runtime (e72rt, ~60 s after boot), and a failed or silent session is opened again
- * after 10, 30, then 60 s. SIGTERM closes the session and ends it.
+ * The location service (-d), for e72shell's GPS screen and Settings and for other programs: it runs while
+ * LOCATION=on and keeps a position from whatever there is (e72-loc.h):
+ *   /etc/e72-location.conf  LOCATION, GPS (the receiver), INTERVAL, WIFI, CELL, ONLINE, TOKEN; written by e72shell,
+ *                           re-read on SIGHUP (LOCATION=off ends the service; GPS=off or a new interval closes the
+ *                           session; the receiver goes back into reset)
+ *   sources                 the receiver's fix; that fix carried on by its speed and course for 30 s (dr); the
+ *                           Wi-Fi in view and the serving cell from what the phone learned, then OpenCellID; with
+ *                           ONLINE=on, BeaconDB when the phone knows nothing there (at most every 2 min; every
+ *                           10 min to learn the place) and for the cells it met but never located. Read every
+ *                           10 s without a fix, 30 s with one; a new Wi-Fi scan every 25 s
+ *   learning                each GPS fix within 50 m (every 10 s) and each online answer locate the serving cell
+ *                           and the access points in view; every cell and access point met is kept
+ *                           (/var/lib/e72-location/learned.txt), so the network works offline next time
+ *   /run/e72-gps.state      rewritten every second, 0600 (it holds the position): "state <s>" (the receiver: off,
+ *                           no-modem, starting, searching, fix, failed), "interval", "session", "sats <in view>
+ *                           <used>", the receiver's own "time", "lat", "lon", "eph", "alt", "epv", "speed",
+ *                           "course", "climb", "sat <prn> <used> <C/N0> <elevation> <azimuth>" lines, and the
+ *                           published one: "pos <gps|dr|wifi|cell|online> <lat> <lon> <accuracy m>", "learned
+ *                           <cells located> <cells met> <access points located>", "wifi <in view>", "cell 0|1"
+ *   /dev/gps0               NMEA: the receiver's with its reports; otherwise the published position every
+ *                           interval as estimated (GGA quality 6, RMC mode E, GST with the error) - gpsd -n /dev/gps0
+ *   /run/e72-gps.pid, /run/e72-gps.log (status lines, no positions)
+ * With an OpenCellID token it brings the cell database up to date every 30 days (e72-cellpos fetch, in the
+ * background). A failed or silent GPS session is opened again after 10, 30, then 60 s. SIGTERM ends it all.
  *
  * The clock (service only): the first report with a position logs "GPS time - system clock", and GPS sets the
  * clock by the rules of e72-clock.h (Settings' time source; auto: unless NTP set it within the hour; over 2 s,
@@ -71,6 +84,7 @@
 #include <unistd.h>
 #include <linux/phonet.h>
 #include "e72-clock.h"
+#include "e72-loc.h"
 
 #ifndef AF_PHONET
 #define AF_PHONET 35
@@ -100,7 +114,6 @@ struct report {
 	struct sat sat[MAX_SATS];
 };
 
-#define CONF "/etc/e72-gps.conf"
 #define STATE_F "/run/e72-gps.state"
 #define PID_F "/run/e72-gps.pid"
 #define LOG_F "/run/e72-gps.log"
@@ -497,26 +510,7 @@ static int run(unsigned interval_ds, unsigned seconds, uint32_t content)
 	return rc;
 }
 
-/* ---- the service (-d) ---- */
-static int conf_load(unsigned *interval_ds)
-{
-	FILE *f = fopen(CONF, "r");
-	char l[64];
-	int on = 0;
-	*interval_ds = 10;
-	while (f && fgets(l, sizeof(l), f)) {
-		l[strcspn(l, "\r\n")] = 0;
-		if (!strncmp(l, "GPS=", 4))
-			on = !strcmp(l + 4, "on");
-		else if (!strncmp(l, "INTERVAL=", 9)) {
-			int v = atoi(l + 9);
-			*interval_ds = (unsigned)(v < 1 ? 1 : v > 60 ? 60 : v) * 10;
-		}
-	}
-	if (f)
-		fclose(f);
-	return on;
-}
+/* ---- the location service (-d) ---- */
 static int modem_up(void)
 {
 	char st[32] = "";
@@ -527,11 +521,6 @@ static int modem_up(void)
 		st[0] = 0;
 	fclose(f);
 	return st[0] && strncmp(st, "stopped", 7);
-}
-static void pause_ms(int ms)	/* until a signal */
-{
-	for (; ms > 0 && !quit && !reload; ms -= 200)
-		poll(NULL, 0, 200);
 }
 static int running(void)	/* a service already runs: its pid */
 {
@@ -554,11 +543,328 @@ static int running(void)	/* a service already runs: its pid */
 	}
 	return strncmp(comm, "e72-gps", 7) ? 0 : p;
 }
+/* NMEA for a position that is not the receiver's own: GGA quality 6 and RMC mode E (estimated), GST with the
+ * error, the time from the clock */
+static void emit_estimated(const struct loc_pos *p)
+{
+	time_t t = time(NULL);
+	struct tm tm;
+	char hms[16], d[32], la[40], lo[40];
+	gmtime_r(&t, &tm);
+	snprintf(hms, sizeof(hms), "%02d%02d%02d.00", tm.tm_hour, tm.tm_min, tm.tm_sec);
+	snprintf(d, sizeof(d), "%02d%02d%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_year % 100);
+	angle(la, sizeof(la), p->lat, 2, 'N', 'S');
+	angle(lo, sizeof(lo), p->lon, 3, 'E', 'W');
+	nmea("GPGGA,%s,%s,%s,6,00,,,M,,M,,", hms, la, lo);
+	nmea("GPRMC,%s,A,%s,%s,,,%s,,,E", hms, la, lo, d);
+	nmea("GPGST,%s,,,,,%.1f,%.1f,", hms, p->acc, p->acc);
+}
+
+enum { G_OFF, G_NOMODEM, G_STARTING, G_ACTIVE, G_FAILED };
+static const char *const gname[] = {"off", "no-modem", "starting", "searching", "failed"};
+
+struct svc {
+	struct loc_conf cf;
+	unsigned ids;			/* report interval, 100 ms */
+	int g, wait_s;			/* the receiver's state, its retry pause */
+	double g_since, g_retry, g_last;	/* monotonic: entered, retry at, last report */
+	struct report r;		/* the last report */
+	int have_r;
+	double fix_t;			/* the last fix (monotonic) */
+	struct report fix;
+	struct loc_learned L;
+	struct loc_cell cell;
+	double cell_t;
+	struct loc_ap ap[LOC_MAXAP];
+	int nap;
+	double ap_t, scan_t, net_t, online_t, resolve_t, learn_t, save_t, db_t;
+	struct loc_pos net;		/* the network's best */
+	struct loc_pos pos;		/* what is published */
+	double emit_t;
+	pid_t fetch_pid;
+};
+
+static double mono(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void svc_state(struct svc *S)
+{
+	char tmp[64];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", STATE_F);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (!f) {
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	const struct report *r = S->have_r && S->g == G_ACTIVE ? &S->r : NULL;
+	fprintf(f, "state %s\ninterval %.1f\nsession %u\n", S->g == G_ACTIVE && r && r->have_pos ? "fix" : gname[S->g],
+		S->ids / 10.0, (unsigned)session);
+	if (r) {
+		int used = 0;
+		for (int i = 0; i < r->nsat; i++)
+			used += r->sat[i].used;
+		fprintf(f, "sats %d %d\n", r->nsat, used);
+		if (r->have_time)
+			fprintf(f, "time %04d-%02d-%02dT%02d:%02d:%05.2fZ\n", r->year, r->month, r->day, r->hour, r->minute,
+				r->second < 59.995 ? r->second : 59.99);
+		if (r->have_pos) {
+			fprintf(f, "lat %.7f\nlon %.7f\n", r->lat, r->lon);
+			if (r->eph >= 0)
+				fprintf(f, "eph %.1f\n", r->eph);
+			if (r->have_alt)
+				fprintf(f, "alt %.1f\n", r->alt);
+			if (r->epv >= 0)
+				fprintf(f, "epv %.1f\n", r->epv);
+			if (r->have_move)
+				fprintf(f, "speed %.2f\ncourse %.1f\nclimb %.2f\n", r->speed, r->course, r->climb);
+		}
+		for (int i = 0; i < r->nsat; i++)
+			fprintf(f, "sat %d %d %.1f %.1f %.1f\n", r->sat[i].prn, r->sat[i].used, r->sat[i].cn0, r->sat[i].elevation,
+				r->sat[i].azimuth);
+	}
+	if (S->pos.ok)
+		fprintf(f, "pos %s %.7f %.7f %.0f\n", S->pos.src, S->pos.lat, S->pos.lon, S->pos.acc);
+	int cl = 0, cm = 0, wl = 0;
+	for (int i = 0; i < S->L.n; i++) {
+		if (S->L.v[i].kind == 'C') {
+			cm++;
+			cl += S->L.v[i].wsum > 0;
+		} else
+			wl += S->L.v[i].wsum > 0;
+	}
+	fprintf(f, "learned %d %d %d\nwifi %d\ncell %d\n", cl, cm, wl, S->nap, S->cell_t > 0 && mono() - S->cell_t < 120);
+	if (fclose(f) == 0)
+		rename(tmp, STATE_F);
+}
+
+/* the receiver: open a session (the 0x91 comes in the loop) */
+static void gps_start(struct svc *S)
+{
+	session = 0;
+	if (send_req(0, 0, S->ids, CONTENT_SATELLITES)) {
+		S->g = G_FAILED;
+		S->g_retry = mono() + 10;
+		return;
+	}
+	S->g = G_STARTING;
+	S->g_since = mono();
+}
+static void gps_stop(struct svc *S, const char *why)
+{
+	if (session) {
+		if (stop_session(session, 3000))
+			note("session %u: no stop confirmation", (unsigned)session);
+		else
+			note("session %u stopped (%s)", (unsigned)session, why);
+	}
+	session = 0;
+	S->have_r = 0;
+}
+static void gps_fail(struct svc *S, const char *why)
+{
+	note("%s", why);
+	gps_stop(S, why);
+	S->wait_s = S->wait_s < 10 ? 10 : S->wait_s < 30 ? 30 : 60;
+	note("trying again in %d s", S->wait_s);
+	S->g = G_FAILED;
+	S->g_retry = mono() + S->wait_s;
+}
+
+static void gps_message(struct svc *S, const uint8_t *m, ssize_t n)
+{
+	if (n >= 12 && m[1] == GPS_POWER_STATUS_RSP && S->g == G_STARTING && !session) {
+		if (m[2] != 1) {
+			char w[64];
+			snprintf(w, sizeof(w), "session refused: status %02x reason %02x", m[2], m[3]);
+			gps_fail(S, w);
+			return;
+		}
+		session = be32(m + 8);
+		note("session %u started, a report every %.1f s", (unsigned)session, S->ids / 10.0);
+		S->g = G_ACTIVE;
+		S->g_last = mono();
+		return;
+	}
+	if (n >= 12 && m[1] == GPS_POWER_STATUS_RSP && session && be32(m + 8) == session && m[2] == 0x21) {
+		session = 0;
+		gps_fail(S, "the server closed the session");
+		return;
+	}
+	if (n < 12 || m[1] != GPS_DATA_IND || S->g != G_ACTIVE || be32(m + 4) != session)
+		return;
+	static int was_fix = -1;
+	static double said;
+	parse_report(m, (size_t)n, &S->r);
+	S->have_r = 1;
+	S->g_last = mono();
+	if (S->r.status != 1) {
+		gps_fail(S, "the receiver failed (the GPS did not answer?)");
+		return;
+	}
+	S->wait_s = 0;
+	gps_clock(&S->r);
+	if (S->r.have_pos) {
+		S->fix = S->r;
+		S->fix_t = S->g_last;
+		emit(&S->r);	/* the receiver's own NMEA */
+	}
+	if (S->r.have_pos != was_fix || S->g_last - said >= 60) {
+		int used = 0;
+		for (int i = 0; i < S->r.nsat; i++)
+			used += S->r.sat[i].used;
+		if (S->r.have_pos)
+			note("fix: %d of %d satellites, error %.0f m", used, S->r.nsat, S->r.eph);
+		else
+			note("no fix yet: %d satellites in view", S->r.nsat);
+		was_fix = S->r.have_pos;
+		said = S->g_last;
+	}
+}
+
+/* the cell and the Wi-Fi: read, remember, locate (offline first), learn from the GPS */
+static void network(struct svc *S, double now)
+{
+	long wall = time(NULL);
+	int fresh_fix = S->fix_t > 0 && now - S->fix_t < 2 * S->ids / 10.0 + 3;
+	if (now - S->net_t < (fresh_fix ? 30 : 10))
+		return;
+	S->net_t = now;
+	char k[40];
+	if (S->cf.cell && modem_up() && loc_serving_cell(&S->cell) == 0) {
+		S->cell_t = now;
+		loc_cell_key(&S->cell, k, sizeof(k));
+		loc_seen(&S->L, 'C', k, wall);
+	}
+	if (S->cf.wifi) {
+		S->nap = loc_wifi_scan(S->ap, LOC_MAXAP);	/* the last scan's results */
+		S->ap_t = now;
+		for (int i = 0; i < S->nap; i++)
+			loc_seen(&S->L, 'W', S->ap[i].bssid, wall);
+		if (now - S->scan_t >= 25) {	/* a new scan for the next round */
+			loc_wifi_scan_start();
+			S->scan_t = now;
+		}
+	} else
+		S->nap = 0;
+	/* learn: the GPS says where the phone is, the cell and access points are what it sees there */
+	if (fresh_fix && S->fix.eph >= 0 && S->fix.eph <= 50 && now - S->learn_t >= 10) {
+		S->learn_t = now;
+		double acc = S->fix.eph < 10 ? 10 : S->fix.eph;
+		if (S->cell_t > 0 && now - S->cell_t < 15) {
+			loc_cell_key(&S->cell, k, sizeof(k));
+			struct loc_item *it = loc_learned_get(&S->L, 'C', k, 1);
+			if (it)
+				loc_observe(&S->L, it, S->fix.lat, S->fix.lon, acc, wall);
+		}
+		for (int i = 0; i < S->nap; i++) {
+			struct loc_item *it = loc_learned_get(&S->L, 'W', S->ap[i].bssid, 1);
+			if (it)
+				loc_observe(&S->L, it, S->fix.lat, S->fix.lon, acc + (S->ap[i].signal > -60 ? 10 : 30), wall);
+		}
+	}
+	/* locate: Wi-Fi the phone knows, else the cell (learned, OpenCellID) */
+	struct loc_pos p = {0};
+	int have_cell = S->cf.cell && S->cell_t > 0 && now - S->cell_t < 60;
+	if (!(S->cf.wifi && loc_wifi_position(&S->L, S->ap, S->nap, &p)) && have_cell)
+		loc_cell_position(&S->L, &S->cell, &p);
+	/* online when the phone knows nothing here (at most every 2 min), or to learn this place (every 10 min) */
+	double since = now - S->online_t;
+	int online_r = -9;
+	if (S->cf.online && !fresh_fix && (since >= (p.ok ? 600 : 120) || S->online_t == 0) && loc_network_up() &&
+	    (have_cell || S->nap >= 2)) {
+		struct loc_pos o;
+		char err[64];
+		S->online_t = now;
+		int r = online_r = loc_online(have_cell ? &S->cell : NULL, S->nap >= 2 ? S->ap : NULL, S->nap >= 2 ? S->nap : 0, &o,
+					      err, sizeof(err));
+		if (r == 1) {	/* also remembered: next time offline */
+			if (have_cell) {
+				loc_cell_key(&S->cell, k, sizeof(k));
+				struct loc_item *it = loc_learned_get(&S->L, 'C', k, 1);
+				if (it)
+					loc_observe(&S->L, it, o.lat, o.lon, o.acc + 100, wall);
+			}
+			if (o.acc <= 150)
+				for (int i = 0; i < S->nap; i++) {
+					struct loc_item *it = loc_learned_get(&S->L, 'W', S->ap[i].bssid, 1);
+					if (it)
+						loc_observe(&S->L, it, o.lat, o.lon, o.acc + 50, wall);
+				}
+			if (!p.ok || o.acc < p.acc)
+				p = o;
+		} else if (verbose)
+			note("online: %s", err);
+	}
+	/* cells met but not located: ask for a few, every 10 min */
+	if (S->cf.online && now - S->resolve_t >= 600 && loc_network_up()) {
+		S->resolve_t = now;
+		int asked = 0;
+		for (int i = 0; i < S->L.n && asked < 5; i++) {
+			struct loc_item *it = &S->L.v[i];
+			struct loc_cell c = {0};
+			char mncs[8];
+			if (it->kind != 'C' || it->wsum > 0 || sscanf(it->key, "%d-%u-%7[0-9]-%u-%u", &c.radio, &c.mcc, mncs, &c.lac, &c.cid) != 5)
+				continue;
+			c.mnc = (unsigned)atoi(mncs);
+			c.mnc3 = strlen(mncs) == 3;
+			struct loc_pos o;
+			char err[64];
+			asked++;
+			if (loc_online(&c, NULL, 0, &o, err, sizeof(err)) == 1)
+				loc_observe(&S->L, it, o.lat, o.lon, o.acc > 300 ? o.acc : 300, wall);
+		}
+	}
+	if (verbose)
+		note("network: cell %d, %d access points, %s, online %d", have_cell, S->nap, p.ok ? p.src : "nothing", online_r);
+	if (p.ok) {
+		p.t = wall;
+		S->net = p;
+		S->net.t = (long)now;	/* monotonic for the aging below */
+	}
+}
+
+/* the best position now: the GPS's, the GPS's carried on (speed, course) for 30 s, the network's */
+static void fuse(struct svc *S, double now)
+{
+	struct loc_pos best = {0};
+	double a;
+	if (S->fix_t > 0) {
+		double age = now - S->fix_t, eph = S->fix.eph >= 0 ? S->fix.eph : 30;
+		if (age <= 2 * S->ids / 10.0 + 3) {
+			best = (struct loc_pos){.ok = 1, .lat = S->fix.lat, .lon = S->fix.lon, .acc = eph};
+			snprintf(best.src, sizeof(best.src), "gps");
+		} else if (age <= 30 && S->fix.have_move) {
+			double d = S->fix.speed * age, c = S->fix.course * M_PI / 180;
+			best = (struct loc_pos){.ok = 1,
+						.lat = S->fix.lat + d * cos(c) / 111320.0,
+						.lon = S->fix.lon + d * sin(c) / (111320.0 * cos(S->fix.lat * M_PI / 180)),
+						.acc = eph + (3 + 0.3 * S->fix.speed) * age};
+			snprintf(best.src, sizeof(best.src), "dr");
+		}
+	}
+	if (S->net.ok) {
+		double age = now - (double)S->net.t;
+		a = S->net.acc + age * 1.0;	/* the phone may have moved since */
+		if (age <= 300 && (!best.ok || a < best.acc)) {
+			best = S->net;
+			best.acc = a;
+		}
+	}
+	S->pos = best;
+}
+
 static int service(int foreground)
 {
-	unsigned interval;
-	if (!conf_load(&interval))
-		return 0;	/* GPS=off: nothing to run */
+	struct svc S0 = {0}, *S = &S0;
+	loc_conf_load(&S->cf);
+	if (!S->cf.location)
+		return 0;	/* location off: nothing to run */
 	if (running()) {
 		note("already running (%s)", PID_F);
 		return 0;
@@ -591,34 +897,87 @@ static int service(int foreground)
 	signal(SIGPIPE, SIG_IGN);
 	nmea_fd = pty_link(NMEA_LINK);
 	out = nmea_fd >= 0;
-	state_path = STATE_F;
-	int wait_s = 0, said_modem = 0;
+	loc_learned_load(&S->L);
+	S->ids = (unsigned)S->cf.interval * 10;
+	S->save_t = mono();
+	note("location: GPS %s, Wi-Fi %s, cell %s, online %s; %d cells and access points known", S->cf.gps ? "on" : "off",
+	     S->cf.wifi ? "on" : "off", S->cf.cell ? "on" : "off", S->cf.online ? "on" : "off", S->L.n);
+	int said_modem = 0;
 	while (!quit) {
+		double now = mono();
 		if (reload) {
 			reload = 0;
-			if (!conf_load(&interval)) {
-				note("switched off");
+			struct loc_conf old = S->cf;
+			loc_conf_load(&S->cf);
+			if (!S->cf.location) {
+				note("location switched off");
 				break;
 			}
+			if ((old.gps && !S->cf.gps) || old.interval != S->cf.interval) {
+				gps_stop(S, !S->cf.gps ? "GPS off" : "new interval");
+				S->g = G_OFF;
+			}
+			S->ids = (unsigned)S->cf.interval * 10;
+			S->net_t = 0;
+			note("settings: GPS %s, Wi-Fi %s, cell %s, online %s", S->cf.gps ? "on" : "off", S->cf.wifi ? "on" : "off",
+			     S->cf.cell ? "on" : "off", S->cf.online ? "on" : "off");
 		}
-		if (!modem_up()) {
-			if (!said_modem++)
+		/* the receiver */
+		if (!S->cf.gps)
+			S->g = G_OFF;
+		else if (!modem_up()) {
+			if (S->g != G_NOMODEM && !said_modem++)
 				note("waiting for the modem runtime");
-			write_state("no-modem", NULL, interval);
-			pause_ms(5000);
-			continue;
+			if (session)
+				gps_stop(S, "no modem");
+			S->g = G_NOMODEM;
+		} else if (S->g == G_OFF || S->g == G_NOMODEM || (S->g == G_FAILED && now >= S->g_retry)) {
+			said_modem = 0;
+			gps_start(S);
+		} else if (S->g == G_STARTING && now - S->g_since > 6)
+			gps_fail(S, "no answer from the location server (resource 0x54)");
+		else if (S->g == G_ACTIVE && now - S->g_last > 20 + S->ids / 10.0)
+			gps_fail(S, "no report for 20 s");
+		uint8_t m[2048];
+		ssize_t n;
+		for (int ms = 500; (n = receive(m, sizeof(m), ms)) > 0; ms = 0)
+			gps_message(S, m, n);
+		network(S, mono());	/* may take seconds (an online lookup): the reports wait in the socket */
+		while ((n = receive(m, sizeof(m), 0)) > 0)
+			gps_message(S, m, n);
+		now = mono();
+		fuse(S, now);
+		/* NMEA: the receiver's own goes with each report (gps_message); an estimated one otherwise */
+		if (S->pos.ok && strcmp(S->pos.src, "gps") && now - S->emit_t >= S->ids / 10.0) {
+			emit_estimated(&S->pos);
+			S->emit_t = now;
 		}
-		said_modem = 0;
-		session = 0;
-		if (run(interval, 0, CONTENT_SATELLITES) == 0) {
-			wait_s = 0;
-			continue;	/* SIGHUP (reload) or SIGTERM */
+		svc_state(S);
+		if (S->L.dirty && now - S->save_t >= 60) {
+			loc_learned_save(&S->L);
+			S->save_t = now;
 		}
-		wait_s = wait_s < 10 ? 10 : wait_s < 30 ? 30 : 60;
-		note("trying again in %d s", wait_s);
-		write_state("failed", NULL, interval);
-		pause_ms(wait_s * 1000);
+		/* the OpenCellID database: with a token, every 30 days (a child: it takes minutes) */
+		if (S->fetch_pid && waitpid(S->fetch_pid, NULL, WNOHANG) == S->fetch_pid)
+			S->fetch_pid = 0;
+		if (!S->fetch_pid && S->cf.token[0] && now - S->db_t >= 6 * 3600 && loc_network_up()) {
+			struct stat st;
+			S->db_t = now;
+			if (stat(LOC_CELLDB, &st) || time(NULL) - st.st_mtime > 30 * 86400) {
+				note("updating the OpenCellID database");
+				S->fetch_pid = fork();
+				if (S->fetch_pid == 0) {
+					execl("/usr/bin/e72-cellpos", "e72-cellpos", "fetch", (char *)NULL);
+					_exit(127);
+				}
+				if (S->fetch_pid < 0)
+					S->fetch_pid = 0;
+			}
+		}
 	}
+	gps_stop(S, "end");
+	if (S->L.dirty)
+		loc_learned_save(&S->L);
 	unlink(STATE_F);
 	unlink(NMEA_LINK);
 	unlink(PID_F);

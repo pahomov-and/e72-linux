@@ -431,43 +431,75 @@ to be running: 3G boot, `/run/e72-mobile/e72rt.pid` exists, `state` ≠ `stopped
 - Protocol and findings — `docs/audio.md` of the research tree, "Stage 5". The first version of the application (DSP tone
   generator through the audio server, type `04`) produced no sound.
 
-## GPS (done, `src/gps.c`, `utils/e72-gps.c`, 2026-12-11)
+## GPS and location (done, `src/gps.c`, `utils/e72-gps.c`, `utils/e72-loc.h`, `utils/e72-cellpos.c`, 2026-12-11)
 
-Built-in application (`X-E72-Builtin=gps`, shortcut `apps/gps.desktop`, on the home screen after Wi-Fi) and
-the GPS section of Settings. The receiver (TI GPS5350) is driven by the modem firmware under e72rt; Linux only
-asks it for positions (ISI resource 0x54).
+Built-in application (`X-E72-Builtin=gps`, shortcut `apps/gps.desktop`, on the home screen after Wi-Fi) and the
+"GPS and location" section of Settings. The aim: a position with some accuracy in any case, with or without the
+GPS, online or offline.
 
-- **The screen:** the state in large letters (GPS is off / Searching: N satellites in view / Position: N of M
-  satellites / Waiting for the modem runtime / The receiver did not answer), then latitude, longitude,
-  accuracy, altitude (± vertical error), speed and course, GPS time (UTC), and a bar per satellite: height by
-  signal (C/N0), green = used in the position, blue = only in view. Enter turns GPS on or off; Esc goes back
+- **The location service** `e72-gps -d` runs while Location is on and publishes the best position it has:
+  1. the GPS receiver's fix (TI GPS5350, driven by the modem firmware under e72rt; Linux asks for positions on
+     ISI resource 0x54);
+  2. that fix carried on by its speed and course for 30 s when it is lost ("estimated", the error grows);
+  3. the Wi-Fi access points in view, from what the phone has learned (a weighted centroid; stronger and surer
+     ones count more);
+  4. the serving cell, from what the phone has learned, then from the OpenCellID database;
+  5. with Online lookup on, BeaconDB (`api.beacondb.net`, the Mozilla Location Service protocol, through `curl`):
+     the cell and the Wi-Fi in view (networks named `..._nomap` are left out), never the IP's location; only
+     when the phone knows nothing there (at most every 2 minutes; every 10 minutes to learn the place).
+  Each source's error grows with its age; the smallest wins. The network is read every 10 s without a GPS fix,
+  every 30 s with one; a new Wi-Fi scan every 25 s.
+- **Learning:** every cell and access point met is kept in `/var/lib/e72-location/learned.txt` (0600, on the
+  rootfs; never sent anywhere). A GPS fix within 50 m (every 10 s) and each online answer locate the cell and the
+  access points in view: their positions are the weighted mean of where the phone was when it saw them. So Wi-Fi
+  and cells keep working offline next time, and cells met but not located yet are asked online when allowed.
+  Tested 2026-12-11: one online answer (±63 m), then ±80 m offline from 18 learned access points, with the GPS
+  receiver off.
+- **Output:** `/run/e72-gps.state` every second (0600: it holds the position): the receiver's state and fix,
+  `pos <gps|dr|wifi|cell|online> <lat> <lon> <accuracy>`, what was learned; NMEA on `/dev/gps0` for other programs
+  (`gpsd -n /dev/gps0`): the receiver's own sentences with a fix, otherwise the published position as estimated
+  (GGA quality 6, RMC mode E, GST with the error).
+- **The screen:** the source and accuracy in large letters (green GPS, blue Wi-Fi or online, orange cell or
+  estimated), latitude and longitude ("≈" when not from the GPS), accuracy with the source, altitude, speed and
+  course, GPS time and a bar per satellite (height by signal, green = used) while the receiver is on; with it off,
+  the Wi-Fi in view, the cell and how much the phone knows. Enter turns the GPS receiver on or off; Esc goes back
   (to Settings when opened from there).
-- **Status bar:** a GPS arrow while GPS is on: dim = no position yet, green = a position, orange = the receiver
-  does not answer.
-- **The service** `e72-gps -d`: the shell writes `/etc/e72-gps.conf` (`GPS=on|off`, `INTERVAL=<s>`) and sends it
-  SIGHUP, or starts it. While on, it keeps a positioning session open, writes `/run/e72-gps.state` on every
-  report (0600: it holds the position) and NMEA to `/dev/gps0` for other programs (`gpsd -n /dev/gps0`). Off
-  closes the session (the receiver goes back into reset) and ends the service. It waits for the modem runtime
-  by itself, and a failed or silent session is opened again after 10, 30, then 60 s. When the setting is on,
-  the shell starts the service at start-up.
-- **Position from the network** (`utils/e72-cellpos.c`, 2026-12-11): while the GPS has no position (or is off) the
-  screen shows an approximate one in orange, marked "≈" and with its source. The modem firmware does not locate
-  the phone from its cell (its network-assisted modes need the operator's positioning centre), so
-  `e72-cellpos` reads the serving cell (network server, `NET_CELL_INFO_GET_REQ`) and looks it up:
-  1. in a database on the card, `/card/linux/cellpos/cells.bin`, built from OpenCellID's CSV:
-     `e72-cellpos fetch <your OpenCellID token>` downloads the country of the serving cell (the token is not
-     kept), or `e72-cellpos import <file.csv.gz>`; nothing leaves the phone;
-  2. if it is not there and "Online lookup" is on, at BeaconDB (`api.beacondb.net`, the Mozilla Location Service
-     protocol, through `curl`): the cell and the Wi-Fi access points in view (networks named `..._nomap` are left
-     out), never the IP's location; at most once per 5 minutes for the same cell. Tens of metres in a city with
-     Wi-Fi (±63 m on the first try), hundreds of metres to kilometres from a cell alone.
-  The screen runs it when it opens and every minute while shown; the result is `/run/e72-cellpos.state`
-  (0600). Settings -> GPS: "Network location" (with the cells in the database) and "Online lookup (BeaconDB,
-  Wi-Fi)", off by default; `/etc/e72-cellpos.conf` `CELLPOS=`, `ONLINE=`. 3G cells: their layout is not known
-  yet (the lookup needs the phone on 2G).
-- **Battery:** the receiver uses power while GPS is on; keep it off when no program needs it.
+- **Status bar:** an arrow while Location is on, coloured by the source as on the screen; dim = no position yet.
+- **Settings -> GPS and location** (`/etc/e72-location.conf`, 0600: `LOCATION`, `GPS`, `INTERVAL`, `WIFI`, `CELL`,
+  `ONLINE`, `TOKEN`; the service re-reads it on SIGHUP): Location (with the source and accuracy), GPS receiver
+  (turns Location on too), Wi-Fi positioning, Cell positioning (with the cells in the database), Online lookup
+  (BeaconDB, off by default), Report interval, Position and satellites..., OpenCellID token (a text field),
+  OpenCellID token from a file... (the token is long to type: put it into a `.txt` file in `/card`,
+  `/card/Documents`, `/card/Download(s)` or `/root`; the newest files first; the first run starting with `pk.`,
+  else of 16 or more letters, digits `. - _`, is taken), opencellid.org (browser)... (log in there, copy the API
+  token), Update the cell database, Learned by the phone.
+- **OpenCellID:** with a token the service downloads the serving cell's country into
+  `/var/lib/e72-location/cells.bin` and brings it up to date every 30 days (`e72-cellpos fetch`); by hand:
+  `e72-cellpos fetch [token] [mcc]` or `e72-cellpos import <file.csv.gz>`. `e72-cellpos stats` shows what is
+  known, `e72-cellpos` one position, `e72-cellpos resolve` asks online for cells met but not located.
+- 3G cells: their layout is not known yet (cells are read on 2G only; Wi-Fi works either way).
+- **Battery:** the receiver uses power while GPS is on; Location without it costs a Wi-Fi scan and a cell
+  query now and then.
 - Without the desktop: `e72-gps` in a terminal (NMEA on stdout, `-p <link>` for a pseudo-terminal, `-k`
-  stops sessions left by a killed client).
+  stops sessions left by a killed client, never the service's).
+
+## Mail (done, `utils/e72-mail.c`, `utils/e72-open.c`, 2026-12-11)
+
+The Mail shortcut (`apps/mail.desktop`, after Messages) runs `e72-mail` in a terminal tab: Alpine's **neomutt**
+(IMAP and SMTP over TLS) with the E72's defaults.
+
+- **Set up once:** without `~/.config/neomutt/neomuttrc`, `e72-mail` asks for the address, the IMAP and SMTP
+  servers (guessed: `imap.<domain>`, `smtp.<domain>`; TLS ports 993 and 465), the login and the password (not
+  echoed; many providers want an app password) and writes that file (0600). `e72-mail --setup` asks again.
+- **Defaults** (`/usr/share/e72/neomuttrc`, sourced by the user's file): a short index for the 53-column screen,
+  newest first, no sidebar; HTML mail as text through elinks (`/usr/share/e72/mailcap`), the plain part first
+  when there is one; nano for writing.
+- **Links:** Ctrl-B in the index or a message lists the message's links with numbers; a number opens that link
+  in the browser. E.g. the login link OpenCellID sends.
+- **Opening a link from a terminal program:** `e72-open <http(s) url>` hands the link to e72shell, an
+  `open <url>` line on the FIFO `/run/e72shell.open` (root only, made by the shell at start). The shell runs the
+  browser full-screen as a shortcut would and comes back to the tab when it ends. `e72-open -p` is the picker:
+  the links of a message on stdin. Without the desktop the link is printed.
 
 ## Battery charge limit (2026-12-06)
 
@@ -504,7 +536,7 @@ The first screen is a list of sections, each with a short summary on the right:
 | Section | Hotkey | Summary | Rows |
 |---|---|---|---|
 | Network | n | Wi-Fi on/off, data on/off or flight mode | Wi-Fi, Wi-Fi networks..., Mobile network, Mobile data, APN |
-| GPS | g | off, or the receiver's state | GPS `< on \| off >` with its state, Report interval `< 1/2/5/10/30 s >`, Position and satellites..., Network location (cells in the database), Online lookup (BeaconDB, Wi-Fi) |
+| GPS and location | g | off, or the position's source and accuracy | Location, GPS receiver, Wi-Fi positioning, Cell positioning, Online lookup (BeaconDB), Report interval, Position and satellites..., OpenCellID token, OpenCellID token from a file..., opencellid.org (browser)..., Update the cell database, Learned by the phone (below, "GPS and location") |
 | Display and lights | d | brightness | Brightness, Dim screen after, Then off after, Keyboard light |
 | Power | p | MHz, battery %, limit | CPU speed, Charge limit, Battery (read-only: %, V, °C, status) |
 | Input | i | trackpad mode | Trackpad (desktop), Trackpad speed |

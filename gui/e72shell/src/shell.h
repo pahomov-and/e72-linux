@@ -192,21 +192,29 @@ void timesrc_note(const char * src);     /* the clock was just set: "manual", "n
 void timesrc_ntp(bool by_user);          /* by_user: toasts */
 bool timesrc_ntp_running(void);
 
-/* ---- GPS (gps.c): the screen, and the switch through the service e72-gps -d ---- */
-void gps_init(lv_obj_t * parent);    /* starts the service when the setting is on */
+/* ---- GPS and location (gps.c): the screen, and the switches, through the service e72-gps -d ---- */
+enum { GO_WIFI, GO_CELL, GO_ONLINE };
+void gps_init(lv_obj_t * parent);    /* starts the service when location is on */
 void gps_show(bool on);
 void gps_key(const kev_t * ev);
-bool gps_enabled(void);              /* the setting (/etc/e72-gps.conf) */
+bool gps_loc_enabled(void);          /* location (/etc/e72-location.conf LOCATION) */
+void gps_loc_enable(bool on);
+bool gps_enabled(void);              /* the GPS receiver (GPS); on turns location on */
 void gps_enable(bool on);
+bool gps_opt(int o);                 /* GO_*: Wi-Fi, cell, online positioning */
+void gps_opt_set(int o, bool on);
 int gps_interval(void);              /* seconds between reports */
 void gps_set_interval(int s);
-int gps_indicator(void);             /* -1 off, 0 no position yet, 1 position, 2 a problem */
-const char * gps_summary(void);      /* a short state for Settings, "" = off */
-bool gps_netloc_enabled(void);       /* the position from the network (e72-cellpos): /etc/e72-cellpos.conf */
-void gps_netloc_set(bool on);
-bool gps_online_enabled(void);       /* ... with BeaconDB online when the cell database lacks the cell */
-void gps_online_set(bool on);
-int gps_netloc_db(void);             /* cells in the database on the card, -1 = none */
+const char * gps_token(void);        /* OpenCellID */
+void gps_set_token(const char * t);
+void gps_web(void);                  /* opencellid.org in the browser */
+int gps_netloc_db(void);             /* cells in the OpenCellID database, -1 = none */
+void gps_db_update(void);            /* download it now (e72-cellpos fetch) */
+bool gps_db_running(void);
+void gps_learned(int * cells, int * aps);   /* what the phone located itself */
+int gps_indicator(void);             /* -1 off, 0 no position, 1 GPS, 2 receiver fails, 3 Wi-Fi/online, 4 cell/estimated */
+const char * gps_summary(void);      /* the position's source and accuracy, "" = off */
+const char * gps_receiver_summary(void);   /* the receiver's state, "" = off */
 
 /* ---- full-screen programs (task.c): a call over them, the background, the switcher ---- */
 void task_run(const app_t * a);          /* run it (or bring it back from the background) until it leaves */

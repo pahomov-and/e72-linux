@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -129,6 +130,47 @@ static void dispatch(const kev_t * ev) {
 	else home_key(ev);
 }
 
+/* other programs ask the shell to open a web link in the browser (utils/e72-open.c: `e72-open <url>`, the mail
+ * client's link list): "open <http(s) url>" lines on a FIFO only root can write; the browser runs full-screen
+ * as a shortcut would, and the screen before it comes back when it ends */
+#define OPEN_FIFO "/run/e72shell.open"
+static int open_fd = -1;
+static void open_init(void) {
+	unlink(OPEN_FIFO);
+	if(!mkfifo(OPEN_FIFO, 0600)) open_fd = open(OPEN_FIFO, O_RDWR | O_NONBLOCK | O_CLOEXEC);   /* RDWR: no EOF */
+}
+static void open_url(const char * u) {
+	if(strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) return;
+	app_t a;
+	memset(&a, 0, sizeof(a));
+	snprintf(a.id, sizeof(a.id), "browser");
+	snprintf(a.name, sizeof(a.name), "Browser");
+	size_t k = (size_t)snprintf(a.exec, sizeof(a.exec), "e72-browser '");
+	for(const char * c = u; *c && k + 6 < sizeof(a.exec); c++) {   /* single-quoted for sh -c: ' as '\'' */
+		if(*c == '\'') { memcpy(a.exec + k, "'\\''", 4); k += 4; }
+		else if((unsigned char)*c >= ' ') a.exec[k++] = *c;
+	}
+	a.exec[k++] = '\'';
+	a.exec[k] = 0;
+	a.trackpad = OFN_POINTER;
+	a.font = -1;
+	a.cpu = CPU_HIGH;
+	shell_launch(&a);
+}
+static void open_io(void) {
+	static char line[2048];
+	static size_t n;
+	char b[512];
+	ssize_t r;
+	while(open_fd >= 0 && (r = read(open_fd, b, sizeof(b))) > 0)
+		for(ssize_t i = 0; i < r; i++) {
+			if(b[i] != '\n') { if(n + 1 < sizeof(line)) line[n++] = b[i]; continue; }
+			line[n] = 0;
+			n = 0;
+			if(!strncmp(line, "open ", 5)) open_url(line + 5);
+		}
+}
+
 static void load_tz(void) {
 	if(getenv("TZ")) return;
 	FILE * f = fopen("/etc/TZ", "r");
@@ -202,6 +244,7 @@ int main(int argc, char ** argv) {
 	gps_init(g_body);
 	timesrc_init();
 	ofn_init(scr);
+	open_init();
 	shell_show(APP_HOME);
 	lv_obj_move_foreground(toast);
 
@@ -211,20 +254,23 @@ int main(int argc, char ** argv) {
 		term_io();
 		wifi_io();
 		task_reap();
+		open_io();
 		ofn_io(ofn_key);
 		uint32_t idle = lv_timer_handler();
 		if(idle > 100) idle = 100;
 		if((int)idle > ofn_idle_ms()) idle = (uint32_t)ofn_idle_ms();
 		/* wake at once on a key or on output from any terminal tab */
-		struct pollfd p[1 + 8 + 1];
+		struct pollfd p[1 + 8 + 1 + 1];
 		int n = 0;
 		if(kbd_fd() >= 0) p[n++] = (struct pollfd){.fd = kbd_fd(), .events = POLLIN};
+		if(open_fd >= 0) p[n++] = (struct pollfd){.fd = open_fd, .events = POLLIN};
 		n += term_pollfds(p + n, 7);
 		n += wifi_pollfd(p + n);
 		n += ofn_pollfd(p + n);
 		poll(p, n, (int)idle);
 	}
 	task_end_all();
+	unlink(OPEN_FIFO);
 	/* blank our picture so the console redraws on a clean screen */
 	lv_obj_clean(lv_layer_top());
 	lv_obj_clean(scr);

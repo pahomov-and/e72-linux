@@ -1,0 +1,27 @@
+# E72 defaults for neomutt (e72-mail writes ~/.config/neomutt/neomuttrc, which sources this file).
+# The screen is 53 columns of 6x12 by 15 lines: a short index, no sidebar.
+
+set charset = "utf-8"
+set send_charset = "utf-8"
+set editor = "nano"
+set ssl_force_tls = yes
+set imap_check_subscribed = yes
+set mail_check = 120
+set timeout = 30
+set sort = reverse-date
+set index_format = "%2C %Z %{%d.%m %H:%M} %-12.12L %s"
+set sidebar_visible = no
+set pager_index_lines = 0
+set pager_stop = yes
+set wait_key = no
+set header_cache = "~/.cache/neomutt/headers"
+set message_cachedir = "~/.cache/neomutt/bodies"
+
+# HTML mail as text (elinks), the plain part first when there is one
+set mailcap_path = "/usr/share/e72/mailcap"
+auto_view text/html
+alternative_order text/plain text/html
+
+# links: Ctrl-B lists the message's links, a number opens one in the browser (e72-open -p)
+set pipe_decode = yes
+macro index,pager \cb "<pipe-message> e72-open -p<enter>" "open a link of this message in the browser"

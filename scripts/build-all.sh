@@ -378,7 +378,7 @@ step_gui() {
 	mkdir -p "$OUT/gui/bin"
 	for c in /repo/utils/*.c; do
 		arm-linux-gnueabi-gcc -Os -static -march=armv6 -mtune=arm1176jzf-s -mfpu=vfp -mfloat-abi=softfp \
-			-Wall -Wextra -o "$OUT/gui/bin/$(basename "$c" .c)" "$c"
+			-Wall -Wextra -o "$OUT/gui/bin/$(basename "$c" .c)" "$c" -lm
 		arm-linux-gnueabi-strip "$OUT/gui/bin/$(basename "$c" .c)"
 	done
 	ls -la "$OUT/gui/bin"

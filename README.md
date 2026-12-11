@@ -39,7 +39,7 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `rootfs/` | SD card rootfs (Alpine armhf) |
 | `gui/e72shell/` | the desktop (LVGL, C); `lang/` interface languages |
 | `gui/lvgl-bench/` | LVGL speed test on the phone |
-| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, calls and SMS daemon, GPS client and service, network position (`e72-cellpos`), a snapshot of the peripheral set-up) |
+| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, calls and SMS daemon, GPS client and service, network position (`e72-cellpos`), mail (`e72-mail`, `e72-open`), a snapshot of the peripheral set-up) |
 | `audio/` | sound through the modem DSP: `dsppcm` (the DSP's PCM ring), `e72pcm` (test tone), `e72-audiod` (ALSA bridge); GPL-2.0 |
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
 | `browser/` | NetSurf for the framebuffer (its own Alpine build container) |
@@ -80,6 +80,7 @@ or an `Image` with Wi-Fi firmware built in.
 | Mobile network: GSM registration, GPRS data that connects by itself, signal in the status bar | ✅ (the SIM receive FIFO is drained in the kernel: no SIM loss on long replies) |
 | Calls: incoming and outgoing, voice both ways, loudspeaker, volume, mute; Phone app with contacts and call log | ✅ no ringtone yet (vibration), no DTMF, no USSD |
 | SMS: sending and receiving, Messages app, unread count in the status bar | ✅ |
+| E-mail: neomutt in a terminal tab (Mail shortcut, set up on the first start); links open in the browser (Ctrl-B) | ✅ set up and links tested; no account tried yet |
 | Modem DSP fault | 🔶 the frequent one (0x12) is fixed; a rare one in idle (0x23, twice, at 597 MHz) is under investigation |
 | Sound: loudspeaker through the modem DSP, ALSA | 🔶 plays; no headphones yet |
 | Battery: level, USB charging, charge limit | ✅ |
@@ -88,7 +89,7 @@ or an `Image` with Wi-Fi firmware built in.
 | Camera: photos up to 5 Mpix, video up to VGA (Motion JPEG; 320x240 at 21 fps in good light), autofocus, LED flash, image settings (`e72shell --camera`) | 🔶 works; the camera's kernel modules and the app go to the SD card by hand for now; no front camera yet |
 | Gallery: photos and videos by day, four views, zoom, playback, delete (`e72shell --gallery`) | ✅ |
 | Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
-| GPS: the modem firmware drives the receiver through e72rt (loads its ROM patch, starts it); GPS app and Settings section, status bar icon; an approximate position from the cell and Wi-Fi (OpenCellID database on the card, BeaconDB online); NMEA for other programs on `/dev/gps0` (`gpsd -n /dev/gps0`) or from `e72-gps` | 🔶 the receiver runs; no position fix seen yet (tried only indoors at night) |
+| GPS: the modem firmware drives the receiver through e72rt (loads its ROM patch, starts it); a location service that falls back to Wi-Fi and the cell network (learned by the phone, OpenCellID, BeaconDB online) when the GPS has no fix or is off, and works offline with what it learned; GPS app, Settings section, status bar icon; NMEA for other programs on `/dev/gps0` (`gpsd -n /dev/gps0`) | 🔶 Wi-Fi / cell positions work (±80 m offline from learned access points); the GPS receiver runs, no satellite fix seen yet (only indoors) |
 | Bluetooth, FM radio | ❌ |
 | GSM / 3G mode switch | ❌ only from Symbian |
 
