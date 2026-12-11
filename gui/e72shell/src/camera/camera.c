@@ -28,8 +28,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PHOTO_DIR "/card/Images"
-#define VIDEO_DIR "/card/Videos"
 #define TOP_H 18
 #define BOT_H 16
 #define ROW_H 17
@@ -334,9 +332,12 @@ static void ui_build(void) {
 static int shots_left(void) {
 	static double mb = -1;
 	static uint32_t when;
-	if(mb < 0 || fsapp_tick() - when > 2000) {	/* the card's free space, every 2 s */
+	if(mb < 0 || fsapp_tick() - when > 2000) {	/* the free space where the shots go, every 2 s */
 		struct statvfs s;
-		mb = statvfs("/card", &s) == 0 ? (double)s.f_bavail * s.f_frsize / 1e6 : 0;
+		const char * dir = fsapp_media_dir(set.video);	/* its partition: /data or /card */
+		char root[16];
+		snprintf(root, sizeof(root), "%.*s", (int)(strrchr(dir, '/') - dir), dir);
+		mb = statvfs(root, &s) == 0 ? (double)s.f_bavail * s.f_frsize / 1e6 : 0;
 		when = fsapp_tick();
 	}
 	return set.video ? (int)(mb * 1000 / video_sizes[set.video_size].kbs / 60)
@@ -538,10 +539,11 @@ static void take_photo(void) {
 		show_toast(_("photo failed: %s"), cam_error());
 		return;
 	}
-	mkdir(PHOTO_DIR, 0755);
+	const char * dir = fsapp_media_dir(false);
+	mkdir(dir, 0755);
 	job.when = tm;
 	job.quality = qualities[set.quality].q;
-	snprintf(job.path, sizeof(job.path), PHOTO_DIR "/IMG_%04d%02d%02d_%02d%02d%02d.jpg", tm.tm_year + 1900,
+	snprintf(job.path, sizeof(job.path), "%s/IMG_%04d%02d%02d_%02d%02d%02d.jpg", dir, tm.tm_year + 1900,
 	         tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 	snprintf(last_name, sizeof(last_name), "%s", strrchr(job.path, '/') + 1);
 	job_busy = 1;
@@ -568,8 +570,9 @@ static void record(void) {
 	struct tm tm;
 	localtime_r(&now, &tm);
 	char p[128];
-	mkdir(VIDEO_DIR, 0755);
-	snprintf(p, sizeof(p), VIDEO_DIR "/VID_%04d%02d%02d_%02d%02d%02d.avi", tm.tm_year + 1900, tm.tm_mon + 1,
+	const char * dir = fsapp_media_dir(true);
+	mkdir(dir, 0755);
+	snprintf(p, sizeof(p), "%s/VID_%04d%02d%02d_%02d%02d%02d.avi", dir, tm.tm_year + 1900, tm.tm_mon + 1,
 	         tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 	if(cam_rec_start(cam, p, 80)) { show_toast(_("cannot record: %s"), cam_error()); return; }
 	if(set.flash == FLASH_ON) cam_torch(cam, true);

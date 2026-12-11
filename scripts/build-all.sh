@@ -486,6 +486,8 @@ step_cell() {
 	rm -rf "$M"; mkdir -p "$M"; cp "$S"/e72mem/* "$M/"
 	make -C "$KSRC" O="$KB" ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- M="$M" KBUILD_MODPOST_WARN=1 modules
 	install -m 644 "$M/e72mem.ko" "$C/"
+	# exFAT (CONFIG_EXFAT_FS=m): the card's data partition p3, mounted on /data by E:\linux\boot.sh
+	arm-linux-gnueabi-strip --strip-debug -o "$C/exfat.ko" "$KB/fs/exfat/exfat.ko"
 	install -m 755 "$S/e72-mobile-boot.sh" "$C/"   # the modem boot script
 	install -m 644 "$S/e72-rec-stop.sh" "$C/"      # flight recorder stop (sourced)
 	ls -la "$C"

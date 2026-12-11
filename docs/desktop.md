@@ -352,8 +352,9 @@ path (audio server control `14` with the values Symbian uses in a call) and writ
 
 ## Gallery (done, `src/gallery/`)
 
-`e72shell --gallery`, the shortcut **Gallery** (`apps/gallery.desktop`): the camera's photos (`/card/Images`, `.jpg`)
-and videos (`/card/Videos`, `.avi`) in one list, newest first, by days (the date and time in the file name, else the
+`e72shell --gallery`, the shortcut **Gallery** (`apps/gallery.desktop`): the camera's photos (`Images/`, `.jpg`)
+and videos (`Videos/`, `.avi`; on `/data` when the card has the data partition, else on `/card`; the camera saves
+there too, `fsapp_media_dir`) in one list, newest first, by days (the date and time in the file name, else the
 file's time, local time). A full-screen program like the camera (both use `src/fsapp.c`: their own LVGL display
 straight into the framebuffer, the keypad read directly, the screen light, the signals); the trackpad gives arrows
 (`X-E72-Trackpad=arrows`).

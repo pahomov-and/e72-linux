@@ -28,4 +28,8 @@ lv_obj_t * fsapp_label(lv_obj_t * parent, const lv_font_t * f, lv_color_t c);
 /* a full-screen message (title, details, "Esc: close") until Esc, End or a signal */
 void fsapp_error(const char * title, const char * msg);
 
+/* where photos (video false) or videos go: on the card's data partition when it is mounted (p3, exFAT, /data, see
+ * E:\linux\boot.sh), else on Symbian's E: (/card): "<root>/Images", "<root>/Videos" */
+const char * fsapp_media_dir(bool video);
+
 #endif

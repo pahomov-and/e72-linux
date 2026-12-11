@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -167,4 +168,10 @@ void fsapp_error(const char * title, const char * msg) {
 		struct pollfd p = {.fd = keypad, .events = POLLIN};
 		poll(&p, keypad >= 0, idle > 100 ? 100 : (int)idle);
 	}
+}
+
+const char * fsapp_media_dir(bool video) {
+	struct stat d, r;
+	bool data = stat("/data", &d) == 0 && stat("/", &r) == 0 && d.st_dev != r.st_dev;	/* a mount point */
+	return data ? (video ? "/data/Videos" : "/data/Images") : (video ? "/card/Videos" : "/card/Images");
 }

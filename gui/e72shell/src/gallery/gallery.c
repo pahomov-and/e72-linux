@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Gallery: `e72shell --gallery`, the camera's photos (/card/Images, .jpg) and videos (/card/Videos, .avi) in one
- * list, newest first, by days; a full-screen program like the camera (fsapp.c).
+/* Gallery: `e72shell --gallery`, the camera's photos (Images/, .jpg) and videos (Videos/, .avi) in one list, newest
+ * first, by days; a full-screen program like the camera (fsapp.c). The folders are on /data when the card's data
+ * partition is mounted there, else on /card (fsapp_media_dir).
  *
  * The list has four views; V (or Menu -> View) goes to the next one, the last one is kept in
  * ~/.config/e72shell/gallery.conf ("view=N"):
@@ -53,8 +54,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PHOTO_DIR "/card/Images"
-#define VIDEO_DIR "/card/Videos"
 #define TOP_H 18
 #define BOT_H 16
 #define AREA_H (SCR_H - TOP_H - BOT_H)	/* the list views' rows between the bars: 206 */
@@ -157,7 +156,7 @@ static int item_cmp(const void * a, const void * b) {
 
 /* both folders, newest first (the time in the name, else the file's, local time); ok[d]: folder d could be read */
 static item_t * scan(int * n, bool ok[2]) {
-	static const char * const dirs[2] = {PHOTO_DIR, VIDEO_DIR};
+	const char * const dirs[2] = {fsapp_media_dir(false), fsapp_media_dir(true)};	/* /data or /card */
 	item_t * v = NULL;
 	int cap = 0;
 	bool full = false;	/* no memory for more: the list so far, the other folder not read (not pruned) */
@@ -254,7 +253,7 @@ static bool cache_path(const char * path, char * out, size_t n) {
 
 /* the thumbnails of files that are gone (the folders that could be read only: no card, no pruning) */
 static void cache_prune(const bool ok[2]) {
-	static const char * const dirs[2] = {PHOTO_DIR, VIDEO_DIR};
+	const char * const dirs[2] = {fsapp_media_dir(false), fsapp_media_dir(true)};	/* /data or /card */
 	DIR * dir = cache_dir[0] ? opendir(cache_dir) : NULL;
 	struct dirent * e;
 	while(dir && (e = readdir(dir))) {
@@ -901,7 +900,8 @@ static void ui_build(void) {
 	lv_obj_set_style_text_align(g_empty, LV_TEXT_ALIGN_CENTER, 0);
 	lv_label_set_long_mode(g_empty, LV_LABEL_LONG_MODE_WRAP);
 	lv_obj_align(g_empty, LV_ALIGN_CENTER, 0, 0);
-	lv_label_set_text_fmt(g_empty, "%s\n\n" PHOTO_DIR "   " VIDEO_DIR, _("No photos or videos yet"));
+	lv_label_set_text_fmt(g_empty, "%s\n\n%s   %s", _("No photos or videos yet"), fsapp_media_dir(false),
+	                      fsapp_media_dir(true));
 	lv_obj_t * top = bar(list_root, 0, TOP_H, C_BAR, LV_OPA_COVER);
 	g_left = fsapp_label(top, font_12, C_TEXT);
 	lv_obj_align(g_left, LV_ALIGN_LEFT_MID, 4, 0);

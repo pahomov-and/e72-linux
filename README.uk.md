@@ -44,7 +44,7 @@ fluffleswaffles/rapuyama-linux); обидва в гілці `e72`, поруч і
 | `sdl/` | SDL2 на фреймбуфері (e72fb) для DOSBox, ScummVM та ігор |
 | `browser/` | NetSurf для фреймбуфера (власний контейнер збирання на Alpine) |
 | `navit/` | навігація Navit для телефона (власний контейнер збирання на Alpine), її `navit.xml`, карти з OpenStreetMap (`navit/maps.sh`) |
-| `tools/` | інструменти для хоста (оболонка через USB serial, передавання файлів, знімки екрана, ssh через один мережевий інтерфейс, видобування Wi-Fi з дампа RAM, аналіз записів у `tools/rec/`) |
+| `tools/` | інструменти для хоста (оболонка через USB serial, передавання файлів, знімки екрана, ssh через один мережевий інтерфейс, видобування Wi-Fi з дампа RAM, налаштування й дані телефона для нової карти (`e72-state.sh`), аналіз записів у `tools/rec/`) |
 | `device/` | невеликі статичні утиліти, що працюють на телефоні |
 | `docs/` | документація (англійською та українською) |
 
@@ -57,10 +57,10 @@ fluffleswaffles/rapuyama-linux); обидва в гілці `e72`, поруч і
 ```sh
 ./build.sh            # → ../var/out/: Image, e72.dtb, linuxe72.sis, e72logs.sis, e72dump.sis
 ./build.sh cell       # ядро зі стеком модема, e72rt, модулі → ../var/out/cell/
-./build.sh rootfs-sd  # робочий стіл, SDL і rootfs для SD-карти → ../var/out/rootfs/
 ./build.sh browser    # NetSurf → ../var/out/gui/browser/
 ./build.sh navit      # Navit → ../var/out/gui/navit/; maptool для цього ПК
-navit/maps.sh europe/liechtenstein   # карта з Geofabrik → ../var/out/navit-maps/liechtenstein.bin, для /card/maps/
+./build.sh rootfs-sd  # робочий стіл, SDL і rootfs для SD-карти (з NetSurf і Navit) → ../var/out/rootfs/
+navit/maps.sh europe/liechtenstein   # карта з Geofabrik → ../var/out/navit-maps/liechtenstein.bin, для /data/maps/ (розділ даних карти)
 ```
 
 Далі див. `docs/build.md`. Не поширюйте зібрані `.sis` (код upstream без ліцензії)

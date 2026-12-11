@@ -2,12 +2,14 @@
 
 # Linux on the SD card (rootfs on ext4)
 
-One card with two partitions:
+One card with three partitions (`mksd.sh`; a card from before 2026-12-11 with two of them gets the third by
+`rootfs/sd-data.sh`, below):
 
 | Partition | FS | Label | What | Seen by |
 |---|---|---|---|---|
 | p1 (first!) | FAT32 | `E72CARD` | `Image`, `e72.dtb`, `*.sis` + regular Symbian files | Symbian (`E:`), Linux (`/card`) |
 | p2 | ext4 | `e72root` | Alpine armhf rootfs + `/swapfile` (1 GiB) | Linux only (`/`) |
+| p3 | exFAT | `E72DATA` | `maps/` (Navit), `Images/`, `Videos/` (the camera) | Linux (`/data`), Windows, macOS, Linux PCs; not Symbian |
 
 - **p1 must be FAT32 and the first partition, MBR partition table.** If Symbian cannot mount the card, it cuts its power,
   and Linux will not see it. The LinuxE72 loader reads `E:\Image` and `E:\e72.dtb` from p1 specifically.
@@ -31,17 +33,33 @@ Packages: `rootfs/packages.txt` (Alpine v3.24 armhf). On top: `/init`, `init.sh`
 
 ```sh
 lsblk -o NAME,SIZE,MODEL,TRAN,RM        # find the card: RM=1, the right size
-rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 GiB + p2 ext4 the rest
+rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 GiB + p2 ext4 8 GiB + p3 exFAT the rest
 rootfs/mksd.sh /dev/sdX 8GiB            # a different FAT size
+ROOT_SIZE=12GiB rootfs/mksd.sh /dev/sdX # a different rootfs size; ROOT_SIZE=all: no p3, p2 the rest
 SWAP_SIZE=0 rootfs/mksd.sh /dev/sdX     # without swapfile
-KERNEL=cell rootfs/mksd.sh /dev/sdX     # boot the cell (3G) kernel by default
+KERNEL=std rootfs/mksd.sh /dev/sdX      # boot the std kernel: no modem, GPS, sound, camera, CPU speed, /data
+MAPS=0 rootfs/mksd.sh /dev/sdX          # without the Navit maps of $E72_VAR/out/navit-maps/
 ```
+
+**Moving to a new card** with your settings and data: first, with the old card in the running phone,
+`SSH="ssh -B <interface>" tools/e72-state.sh save root@<phone>` takes them over ssh into
+`$E72_PRIVATE/state/<date>/` (0600, outside git: Wi-Fi and mail passwords, messages, places):
+- `rootfs.tar`: root's home (e72shell, mail accounts, Navit, NetSurf, ssh; no caches), `/etc/e72-*.conf`, time
+  zone, host name, `/var/lib/e72-*` (learned Wi-Fi / cells, the OpenCellID database, SMS, calls);
+- `card.tar`: from E: `linux/` (Wi-Fi networks, ssh host keys and keys, autoboot, the Wi-Fi firmware, MAC and
+  audio data the loader took from Symbian), Symbian's folders, `games/`, your files at the top; not the kernels,
+  logs, dumps or the recorder;
+- `media.tar`: the Linux camera's photos and videos (they go to p3).
+
+Then `STATE=$E72_PRIVATE/state/<date> rootfs/mksd.sh /dev/sdX` writes the new card and puts them
+back: the phone starts with its networks, keys and settings. A name the old kernel could not read (`?` for
+Cyrillic letters before `CONFIG_FAT_DEFAULT_UTF8`) is saved as `renamed-<n>`.
 
 The script writes everything the phone needs, no manual copying:
 
 | On the card | From |
 |---|---|
-| `Image`, `e72.dtb` | the normal build (`KERNEL=std`, the default) or the cell build with `KERNEL=cell` (then the normal copies go as `Image.std` / `e72.dtb.std`) |
+| `Image`, `e72.dtb` | the cell build (`KERNEL=cell`, the default since 2026-12-11; the std copies go as `Image.std` / `e72.dtb.std`) or the std build with `KERNEL=std` |
 | `linuxe72.sis`, `e72logs.sis`, `e72dump.sis` | `out/` |
 | `linux/boot.sh`, `linux/cell/` (e72rt, modules, sound, scripts — everything from `out/cell` but its `Image` and dtbs) | `out/cell`, `rootfs/card/linux/boot.sh` |
 | `linux/cell/imei` | `private/cell/imei` (if it exists) |
@@ -53,6 +71,39 @@ The WLAN firmware, the MAC and the audio buffers are still written by the loader
 
 Safeguards in the script: only a whole removable disk, not a partition, not the disk holding the system root. Before erasing you must type the device
 name. Card partitions mounted on the host are unmounted by the script itself.
+
+## A data partition on a card already in use (`rootfs/sd-data.sh`, on the host, needs sudo)
+
+Maps, photos and videos do not belong in the rootfs: p3, exFAT, takes them, and any computer reads it (no 4 GB
+file limit as FAT32 has). p1 cannot be exFAT: Symbian does not read it, and the loader starts Linux from E:.
+
+```
+ sector 0      2048         8 390 656       25 167 872                  62 333 952   (a 32 GB card)
+ ┌─MBR─┬────────────────┬────────────────┬─────────────────────────────────────┐
+ │     │ p1  FAT32 4 GiB│ p2  ext4 8 GiB │ p3  exFAT 17.7 GiB   "E72DATA"      │
+ │     │ E: / /card     │ rootfs  /      │ /data                               │
+ └─────┴────────────────┴────────────────┴─────────────────────────────────────┘
+```
+
+```sh
+lsblk -o NAME,SIZE,MODEL,TRAN,RM        # the card in a card reader: RM=1, the right size
+rootfs/sd-data.sh /dev/sdX              # p2 → 8 GiB, p3 exFAT on the rest
+rootfs/sd-data.sh /dev/sdX 10GiB        # another size for the rootfs
+BACKUP=0 MAPS=0 rootfs/sd-data.sh /dev/sdX
+```
+
+The script checks that the card is what `mksd.sh` writes (MBR, p1 FAT32, p2 ext4 to the end, nothing else), shows
+the plan and wants the device name typed. Then:
+1. an image of the whole card in `$E72_VAR/backup/` (sparse; the way back is printed);
+2. `e2fsck -f`, `resize2fs` of p2, then the table: p2 shorter (same start), p3 type 7 on the rest; p1 untouched;
+3. `mkfs.exfat -L E72DATA`, folders `maps/`, `Images/`, `Videos/`;
+4. on p1: `linux/boot.sh` and `linux/cell/exfat.ko` (`CONFIG_EXFAT_FS=m` in `e72_cell_defconfig`);
+5. the Linux camera's `IMG_*.jpg` / `VID_*.avi` move from p1 to p3 (Symbian's own files stay);
+6. the maps of `$E72_VAR/out/navit-maps/` go to `maps/`.
+
+On the phone `E:\linux\boot.sh` loads `exfat.ko` and mounts p3 on `/data` (`noatime,iocharset=utf8`); without p3
+nothing changes. The camera then saves to `/data/Images` and `/data/Videos`, the gallery shows them, Navit loads
+`/data/maps/*.bin`. System state stays in the rootfs (`/var/lib`: Unix permissions, private data).
 
 ## First boot from the card
 
@@ -137,7 +188,7 @@ Wi-Fi came up on the firmware the loader took from the ROM, and the audio buffer
 
 ## After writing a new card (checked 2026-12-07)
 
-- ssh: the card has a new dropbear host key, so the host warns "REMOTE HOST IDENTIFICATION HAS CHANGED";
-  remove the old line for the phone's address from `~/.ssh/known_hosts`.
-- Wi-Fi networks are not on a new card: `wifi '<SSID>' '<password>'` once.
+- Without `STATE=` (above): the card has a new dropbear host key, so the host warns "REMOTE HOST IDENTIFICATION
+  HAS CHANGED" (remove the old line for the phone's address from `~/.ssh/known_hosts`), and Wi-Fi networks are
+  not on it: `wifi '<SSID>' '<password>'` once. With `STATE=` both come from the old card.
 - The first boot on a new card brought mobile data up without any reply (RX 0); after a reboot it worked.

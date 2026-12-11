@@ -2,12 +2,14 @@
 
 # Linux на SD-карті (rootfs на ext4)
 
-Карта одна, на ній два розділи:
+Карта одна, на ній три розділи (`mksd.sh`; карта до 2026-12-11 з двома отримує третій через
+`rootfs/sd-data.sh`, нижче):
 
 | Розділ | ФС | Мітка | Що | Хто бачить |
 |---|---|---|---|---|
 | p1 (перший!) | FAT32 | `E72CARD` | `Image`, `e72.dtb`, `*.sis` + звичайні файли Symbian | Symbian (`E:`), Linux (`/card`) |
 | p2 | ext4 | `e72root` | rootfs Alpine armhf + `/swapfile` (1 ГіБ) | лише Linux (`/`) |
+| p3 | exFAT | `E72DATA` | `maps/` (Navit), `Images/`, `Videos/` (камера) | Linux (`/data`), Windows, macOS, Linux-ПК; не Symbian |
 
 - **p1 обов'язково FAT32 і перший, таблиця розділів MBR.** Якщо Symbian не змонтує карту, він вимикає їй живлення,
   і Linux її не побачить. Завантажувач LinuxE72 читає `E:\Image` і `E:\e72.dtb` саме з p1.
@@ -31,17 +33,34 @@
 
 ```sh
 lsblk -o NAME,SIZE,MODEL,TRAN,RM        # знайти карту: RM=1, правильний розмір
-rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 ГіБ + p2 ext4 решта
+rootfs/mksd.sh /dev/sdX                 # p1 FAT32 4 ГіБ + p2 ext4 8 ГіБ + p3 exFAT решта
 rootfs/mksd.sh /dev/sdX 8GiB            # інший розмір FAT
+ROOT_SIZE=12GiB rootfs/mksd.sh /dev/sdX # інший розмір rootfs; ROOT_SIZE=all: без p3, p2 на решту
 SWAP_SIZE=0 rootfs/mksd.sh /dev/sdX     # без swapfile
-KERNEL=cell rootfs/mksd.sh /dev/sdX     # типово завантажується cell (3G) ядро
+KERNEL=std rootfs/mksd.sh /dev/sdX      # завантажувати std-ядро: без модема, GPS, звуку, камери, частоти CPU, /data
+MAPS=0 rootfs/mksd.sh /dev/sdX          # без карт Navit з $E72_VAR/out/navit-maps/
 ```
+
+**Перехід на нову карту** з вашими налаштуваннями й даними: спершу, коли стара карта в увімкненому телефоні,
+`SSH="ssh -B <інтерфейс>" tools/e72-state.sh save root@<телефон>` забирає їх по ssh у
+`$E72_PRIVATE/state/<дата>/` (0600, поза git: паролі Wi-Fi і пошти, повідомлення, місця):
+- `rootfs.tar`: домашня тека root (e72shell, поштові скриньки, Navit, NetSurf, ssh; без кешів),
+  `/etc/e72-*.conf`, часовий пояс, ім'я хоста, `/var/lib/e72-*` (вивчені Wi-Fi / соти, база OpenCellID, SMS,
+  дзвінки);
+- `card.tar`: з E: `linux/` (мережі Wi-Fi, ключі хоста ssh і ключі, autoboot, прошивка Wi-Fi, MAC і аудіодані,
+  що завантажувач узяв із Symbian), теки Symbian, `games/`, ваші файли верхнього рівня; не ядра, журнали, дампи
+  чи самописець;
+- `media.tar`: фото й відео камери Linux (ідуть на p3).
+
+Потім `STATE=$E72_PRIVATE/state/<дата> rootfs/mksd.sh /dev/sdX` пише нову карту й кладе їх назад:
+телефон стартує зі своїми мережами, ключами й налаштуваннями. Назва, яку старе ядро не могло прочитати (`?`
+замість кириличних літер до `CONFIG_FAT_DEFAULT_UTF8`), зберігається як `renamed-<n>`.
 
 Скрипт пише все, що потрібно телефону, без ручного копіювання:
 
 | На карті | Звідки |
 |---|---|
-| `Image`, `e72.dtb` | звичайна збірка (`KERNEL=std`, типово) або cell-збірка з `KERNEL=cell` (тоді звичайні копії йдуть як `Image.std` / `e72.dtb.std`) |
+| `Image`, `e72.dtb` | cell-збірка (`KERNEL=cell`, типово з 2026-12-11; std-копії йдуть як `Image.std` / `e72.dtb.std`) або std-збірка з `KERNEL=std` |
 | `linuxe72.sis`, `e72logs.sis`, `e72dump.sis` | `out/` |
 | `linux/boot.sh`, `linux/cell/` (e72rt, модулі, звук, скрипти — все з `out/cell` крім її `Image` і dtb) | `out/cell`, `rootfs/card/linux/boot.sh` |
 | `linux/cell/imei` | `private/cell/imei` (якщо є) |
@@ -53,6 +72,40 @@ FW і MAC Wi-Fi та буфери звуку записує сам завант�
 
 Захист у скрипті: лише цілий знімний диск, не розділ, не диск із коренем системи. Перед стиранням потрібно ввести ім'я
 пристрою. Розділи карти, змонтовані на хості, скрипт відмонтовує сам.
+
+## Розділ даних на карті, що вже працює (`rootfs/sd-data.sh`, на хості, потрібен sudo)
+
+Карти, фото й відео не належать до rootfs: їх бере p3, exFAT, і його читає будь-який комп'ютер (без обмеження 4 ГБ
+на файл, як у FAT32). p1 не може бути exFAT: Symbian його не читає, а завантажувач запускає Linux з E:.
+
+```
+ сектор 0      2048         8 390 656       25 167 872                  62 333 952   (карта 32 ГБ)
+ ┌─MBR─┬────────────────┬────────────────┬─────────────────────────────────────┐
+ │     │ p1  FAT32 4 GiB│ p2  ext4 8 GiB │ p3  exFAT 17,7 GiB   «E72DATA»      │
+ │     │ E: / /card     │ rootfs  /      │ /data                               │
+ └─────┴────────────────┴────────────────┴─────────────────────────────────────┘
+```
+
+```sh
+lsblk -o NAME,SIZE,MODEL,TRAN,RM        # карта в кардридері: RM=1, потрібний розмір
+rootfs/sd-data.sh /dev/sdX              # p2 → 8 ГіБ, p3 exFAT на решті
+rootfs/sd-data.sh /dev/sdX 10GiB        # інший розмір rootfs
+BACKUP=0 MAPS=0 rootfs/sd-data.sh /dev/sdX
+```
+
+Скрипт перевіряє, що карта така, як пише `mksd.sh` (MBR, p1 FAT32, p2 ext4 до кінця, більше нічого), показує план
+і просить ввести назву пристрою. Далі:
+1. образ усієї карти в `$E72_VAR/backup/` (розріджений; як повернути — друкується);
+2. `e2fsck -f`, `resize2fs` для p2, потім таблиця: p2 коротший (той самий початок), p3 типу 7 на решті; p1 не
+   змінюється;
+3. `mkfs.exfat -L E72DATA`, теки `maps/`, `Images/`, `Videos/`;
+4. на p1: `linux/boot.sh` і `linux/cell/exfat.ko` (`CONFIG_EXFAT_FS=m` у `e72_cell_defconfig`);
+5. `IMG_*.jpg` / `VID_*.avi` камери Linux переїжджають з p1 на p3 (власні файли Symbian лишаються);
+6. карти з `$E72_VAR/out/navit-maps/` ідуть у `maps/`.
+
+На телефоні `E:\linux\boot.sh` завантажує `exfat.ko` і монтує p3 у `/data` (`noatime,iocharset=utf8`); без p3
+нічого не змінюється. Камера тоді зберігає в `/data/Images` і `/data/Videos`, галерея їх показує, Navit бере
+`/data/maps/*.bin`. Стан системи лишається в rootfs (`/var/lib`: права Unix, приватні дані).
 
 ## Перше завантаження з карти
 
@@ -138,8 +191,8 @@ LinuxE72 реєструється у списку автозапуску Symbian
 
 ## Після запису нової карти (перевірено 2026-12-07)
 
-- ssh: на карті новий ключ хоста dropbear, тому хост попереджає «REMOTE HOST IDENTIFICATION HAS CHANGED»;
-  видаліть старий рядок з адресою телефону з `~/.ssh/known_hosts`.
-- Мереж Wi-Fi на новій карті немає: один раз `wifi '<SSID>' '<пароль>'`.
+- Без `STATE=` (вище): на карті новий ключ хоста dropbear, тому хост попереджає «REMOTE HOST IDENTIFICATION HAS
+  CHANGED» (видаліть старий рядок з адресою телефону з `~/.ssh/known_hosts`), і мереж Wi-Fi на ній немає: один
+  раз `wifi '<SSID>' '<пароль>'`. Зі `STATE=` і те, і те береться зі старої карти.
 - Перше завантаження з нової карти підняло мобільні дані без жодної відповіді (RX 0); після перезавантаження
   все працювало.

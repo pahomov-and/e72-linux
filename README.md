@@ -44,7 +44,7 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
 | `browser/` | NetSurf for the framebuffer (its own Alpine build container) |
 | `navit/` | Navit navigation for the phone (its own Alpine build container), its `navit.xml`, maps from OpenStreetMap (`navit/maps.sh`) |
-| `tools/` | host tools (USB serial shell, file push, screenshots, ssh through one network interface, Wi-Fi extraction from a RAM dump, recorder analysis in `tools/rec/`) |
+| `tools/` | host tools (USB serial shell, file push, screenshots, ssh through one network interface, Wi-Fi extraction from a RAM dump, the phone's settings and data for a new card (`e72-state.sh`), recorder analysis in `tools/rec/`) |
 | `device/` | small static tools that run on the phone |
 | `docs/` | documentation (English and Ukrainian) |
 
@@ -57,10 +57,10 @@ Nothing vendor-owned is in this repository. Downloads, build trees and results g
 ```sh
 ./build.sh            # → ../var/out/: Image, e72.dtb, linuxe72.sis, e72logs.sis, e72dump.sis
 ./build.sh cell       # the kernel with the modem stack, e72rt, modules → ../var/out/cell/
-./build.sh rootfs-sd  # the desktop, SDL and the SD card rootfs → ../var/out/rootfs/
 ./build.sh browser    # NetSurf → ../var/out/gui/browser/
 ./build.sh navit      # Navit → ../var/out/gui/navit/; maptool for this PC
-navit/maps.sh europe/liechtenstein   # a map from Geofabrik → ../var/out/navit-maps/liechtenstein.bin, for /card/maps/
+./build.sh rootfs-sd  # the desktop, SDL and the SD card rootfs (with NetSurf and Navit) → ../var/out/rootfs/
+navit/maps.sh europe/liechtenstein   # a map from Geofabrik → ../var/out/navit-maps/liechtenstein.bin, for /data/maps/ (the card's data partition)
 ```
 
 Then see `docs/build.md`. Do not redistribute the built `.sis` (upstream code without a licence)
