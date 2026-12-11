@@ -181,6 +181,17 @@ bool phone_call_screen(void);            /* the call screen is wanted now (ringi
 void phone_poll(void);                   /* the call state without LVGL's timers (a full-screen program) */
 void phone_vibrate(int ms);              /* a short buzz through e72-phoned */
 
+/* ---- the clock's source (timesrc.c): /etc/e72-time.conf, NTP, the last sync ---- */
+enum { TS_AUTO, TS_GPS, TS_NTP, TS_SYMBIAN, TS_N };
+void timesrc_init(void);
+int timesrc_get(void);
+void timesrc_set(int s);
+const char * timesrc_name(int s);    /* "auto", "GPS", "NTP", "Symbian" */
+void timesrc_last(char * b, size_t n);   /* "NTP 10:21", "" */
+void timesrc_note(const char * src);     /* the clock was just set: "manual", "ntp" */
+void timesrc_ntp(bool by_user);          /* by_user: toasts */
+bool timesrc_ntp_running(void);
+
 /* ---- GPS (gps.c): the screen, and the switch through the service e72-gps -d ---- */
 void gps_init(lv_obj_t * parent);    /* starts the service when the setting is on */
 void gps_show(bool on);

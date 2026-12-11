@@ -2,8 +2,8 @@
 /* Wi-Fi manager: talks to wpa_supplicant over its control socket (the wpa_cli
  * protocol: unix datagrams to /run/wpa_supplicant/wlan0), keeps any number of
  * saved networks in /etc/wpa_supplicant/wpa_supplicant.conf (on the card) via
- * SAVE_CONFIG, starts udhcpc on CTRL-EVENT-CONNECTED and ntpd once the clock is
- * still 1970 with an address.
+ * SAVE_CONFIG, starts udhcpc on CTRL-EVENT-CONNECTED (NTP: timesrc.c, once there is a
+ * default route).
  *
  * The event socket stays attached while the shell runs (not only while the app
  * is open), so DHCP / wrong-password handling work from the terminal as well. */
@@ -44,7 +44,6 @@ static int pending_id = -1;
 static int retry_id = -1;      /* the network the password dialog re-asks for */      /* a network added just now: removed again on a wrong password */
 static char cur_ssid[33], cur_ip[20];
 static char state[24];
-static bool ntp_started;
 static int rssi = -100;          /* SIGNAL_POLL every 3 s while associated */
 static bool associated;
 static uint32_t last_check;
@@ -620,13 +619,6 @@ void wifi_io(void) {
 		char * p = strstr(r, "AVG_RSSI=");
 		if(!p) p = strstr(r, "RSSI=");
 		if(p) rssi = atoi(strchr(p, '=') + 1);
-	}
-	time_t t = time(NULL);
-	struct tm tm;
-	gmtime_r(&t, &tm);
-	if(ip && tm.tm_year + 1900 < 2025 && !ntp_started) {
-		ntp_started = true;
-		run("(timeout 30 ntpd -n -q -p pool.ntp.org >/dev/null 2>&1 &)");
 	}
 }
 

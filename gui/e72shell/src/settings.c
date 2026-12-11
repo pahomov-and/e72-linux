@@ -164,32 +164,11 @@ static void ed_apply(void) {
 	time_t s = mktime(&t);
 	struct timespec ts = {.tv_sec = s};
 	if(s == (time_t)-1 || clock_settime(CLOCK_REALTIME, &ts)) shell_toast(_("set clock: %s"), strerror(errno));
-	else shell_toast("%s", _("clock set (until the next boot: no RTC)"));
+	else { timesrc_note("manual"); shell_toast("%s", _("clock set (until the next boot: no RTC)")); }
 }
 
-/* ---------- ntp ---------- */
-static pid_t ntp_pid;
-static lv_timer_t * ntp_timer;
-
-static void ntp_check(lv_timer_t * t) {
-	int st;
-	if(waitpid(ntp_pid, &st, WNOHANG) != ntp_pid) return;
-	lv_timer_delete(t); ntp_timer = NULL; ntp_pid = 0;
-	if(WIFEXITED(st) && WEXITSTATUS(st) == 0) shell_toast("%s", _("time synced (NTP)"));
-	else shell_toast("%s", _("NTP failed (Wi-Fi connected?)"));
-}
-
-static void ntp_start(void) {
-	if(ntp_pid) return;
-	ntp_pid = fork();
-	if(ntp_pid == 0) {
-		execlp("timeout", "timeout", "20", "ntpd", "-n", "-q", "-p", "pool.ntp.org", (char *)NULL);
-		_exit(127);
-	}
-	if(ntp_pid < 0) { ntp_pid = 0; return; }
-	shell_toast("%s", _("syncing..."));
-	ntp_timer = lv_timer_create(ntp_check, 500, NULL);
-}
+/* ---------- ntp: timesrc.c ---------- */
+static void ntp_start(void) { timesrc_ntp(true); }
 
 /* ---------- screen / keyboard light (/etc/e72-lights.conf, read by e72-lights) ---------- */
 #define LCONF "/etc/e72-lights.conf"
@@ -558,10 +537,24 @@ static void e_dt(void) {
 	if(ed.tm_year < 125) ed.tm_year = 126;
 	efield = 3; mode = S_TIME;
 }
-static void v_ntp(char * b, size_t n) { snprintf(b, n, "%s", ntp_pid ? "..." : ""); }
+static void v_ntp(char * b, size_t n) { snprintf(b, n, "%s", timesrc_ntp_running() ? "..." : ""); }
+/* the source of the clock (timesrc.c) and its last set */
+static void v_tsrc(char * b, size_t n) {
+	char l[32];
+	timesrc_last(l, sizeof(l));
+	snprintf(b, n, "%s%s< %s >", l, l[0] ? "  " : "", _(timesrc_name(timesrc_get())));
+}
+static void c_tsrc(int d) {
+	int s = (timesrc_get() + d + TS_N) % TS_N;
+	timesrc_set(s);
+	shell_toast("%s", _(s == TS_AUTO ? "Time: NTP on a network, GPS with a position (NTP first)" :
+	                    s == TS_GPS ? "Time: from GPS with a position (GPS on)" :
+	                    s == TS_NTP ? "Time: NTP on a network" : "Time: Symbian's clock at boot only"));
+}
 static const srow_t r_time[] = {
 	{LV_SYMBOL_GPS, "Time zone", v_zone, NULL, e_zone},
 	{LV_SYMBOL_EDIT, "Date and time", v_dt, NULL, e_dt},
+	{LV_SYMBOL_LOOP, "Time source", v_tsrc, c_tsrc, NULL},
 	{LV_SYMBOL_REFRESH, "Sync time now (NTP)", v_ntp, NULL, ntp_start},
 };
 

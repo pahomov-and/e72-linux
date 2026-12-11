@@ -76,7 +76,7 @@ or an `Image` with Wi-Fi firmware built in.
 | Browser: NetSurf, elinks in the terminal | ✅ |
 | Interface languages: English, Ukrainian | ✅ |
 | Optical trackpad (Navi): arrows or mouse pointer | ✅ |
-| Wi-Fi, SSH, NTP, time zones | ✅ |
+| Wi-Fi, SSH, time zones; the clock: Symbian's at boot, then NTP and GPS (Settings: time source auto / GPS / NTP / Symbian) | ✅ |
 | Mobile network: GSM registration, GPRS data that connects by itself, signal in the status bar | ✅ (the SIM receive FIFO is drained in the kernel: no SIM loss on long replies) |
 | Calls: incoming and outgoing, voice both ways, loudspeaker, volume, mute; Phone app with contacts and call log | ✅ no ringtone yet (vibration), no DTMF, no USSD |
 | SMS: sending and receiving, Messages app, unread count in the status bar | ✅ |

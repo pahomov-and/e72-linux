@@ -200,6 +200,7 @@ int main(int argc, char ** argv) {
 	sms_init(g_body);
 	phone_init(g_body);
 	gps_init(g_body);
+	timesrc_init();
 	ofn_init(scr);
 	shell_show(APP_HOME);
 	lv_obj_move_foreground(toast);

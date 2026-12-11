@@ -186,7 +186,6 @@
 "set clock: %s" = "встановлення годинника: %s"
 "clock set (until the next boot: no RTC)" = "час встановлено (до перезавантаження: немає RTC)"
 "time synced (NTP)" = "час синхронізовано (NTP)"
-"NTP failed (Wi-Fi connected?)" = "NTP не вдався (Wi-Fi підключено?)"
 "syncing..." = "синхронізація..."
 
 # ---- sketch
@@ -384,6 +383,17 @@
 "no report for %ld s" = "немає звіту вже %ld с"
 "m" = "м"
 "km/h" = "км/год"
+
+# ---- the clock's source (timesrc.c; Settings -> Date and time -> Time source)
+"Time source" = "Джерело часу"
+"NTP" = "NTP"
+"Symbian" = "Symbian"
+"by hand" = "вручну"
+"Time: NTP on a network, GPS with a position (NTP first)" = "Час: NTP, коли є мережа, GPS, коли є місце (спершу NTP)"
+"Time: from GPS with a position (GPS on)" = "Час: з GPS, коли є місце (GPS увімкнено)"
+"Time: NTP on a network" = "Час: NTP, коли є мережа"
+"Time: Symbian's clock at boot only" = "Час: лише годинник Symbian під час завантаження"
+"NTP failed (no network?)" = "NTP не вдався (немає мережі?)"
 
 # ---- full-screen programs (task.c): the background, the switcher
 "%s: in the background" = "%s: у фоні"

@@ -189,11 +189,27 @@ X-E72-Font=4x6                   ; terminal font of the tab: 4x6, 5x8, 6x10, 6x1
 
 ### Clock without RTC
 
-1. **NTP** (`busybox ntpd -q`) right after Wi-Fi gets an IP. Works only with a network.
-2. **Time from Symbian** (done): right before the handoff the LinuxE72 loader writes Symbian's clock and UTC offset to
-   `E:\linux\e72-time`; `e72-boot.sh` sets the clock from it (plus the uptime) and deletes the file. The clock is
-   right after boot, without a network. Unless the user set a time zone, `/etc/TZ` is made from the offset (marked
-   by `/etc/TZ.e72auto`).
+1. **Time from Symbian at boot, always** (done): right before the handoff the LinuxE72 loader writes Symbian's
+   clock and UTC offset to `E:\linux\e72-time`; `e72-boot.sh` sets the clock from it (plus the uptime) and deletes
+   the file. The clock is about right after boot, without a network, but only as right as Symbian's (once 8.5 min
+   behind, 2026-12-11). Unless the user set a time zone, `/etc/TZ` is made from the offset (marked by
+   `/etc/TZ.e72auto`).
+2. **Then the time source** (2026-12-11, `src/timesrc.c`; Settings -> Date and time -> Time source),
+   `/etc/e72-time.conf` `SOURCE=`:
+   - `auto` (the default): NTP whenever there is a network, GPS when GPS is on and has a position; GPS does
+     not change a clock NTP set within the last hour;
+   - `gps`: GPS only (it needs GPS on, Settings -> GPS);
+   - `ntp`: NTP only;
+   - `symbian`: nothing after the boot.
+   A clock that is not set at all (before 2025: no time from Symbian) takes any of them.
+   - **NTP** (`busybox ntpd -q`, pool.ntp.org): once there is a default route (Wi-Fi or mobile data), then every
+     6 hours; a failure is retried after 5 minutes. "Sync time now (NTP)" runs it at once in any mode.
+   - **GPS** (the service `e72-gps -d`): the first report with a position logs "GPS time - system clock" to
+     `/run/e72-gps.log`; a difference over 2 s sets the clock. Not by more than a week when the clock is already
+     set (a GPS week roll-over). Whether the firmware's time is UTC or GPS time (18 s ahead) is to be checked on
+     the first real position: that log line shows it next to an NTP-set clock.
+   - The last set (or confirmation) is `/run/e72-time.last` (`ntp|gps|manual <unix time>`), shown next to the
+     setting ("NTP 10:41").
 3. Time zone: `/etc/TZ` (musl understands a POSIX string, e.g. `EET-2EEST,M3.5.0/3,M10.5.0/4`).
 
 ## Wi-Fi manager (done, `src/wifi.c`)
@@ -472,7 +488,7 @@ The first screen is a list of sections, each with a short summary on the right:
 | Power | p | MHz, battery %, limit | CPU speed, Charge limit, Battery (read-only: %, V, °C, status) |
 | Input | i | trackpad mode | Trackpad (desktop), Trackpad speed |
 | Sound | s | volume | Volume (same steps as the side keys), Sound test... |
-| Date and time | t | time and zone | Time zone, Date and time, Sync time now (NTP) |
+| Date and time | t | time and zone | Time zone, Date and time, Time source `< auto \| GPS \| NTP \| Symbian >` with the last set, Sync time now (NTP) |
 | Language | l | the language name | Interface language `< English \| Українська >` |
 | About | a | — | Kernel, Modem (state from `/run/e72-mobile/state`), Memory, Card, Uptime, Desktop build; sensors (below) |
 
