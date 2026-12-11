@@ -16,6 +16,8 @@ This repository adds:
 - the **mobile network under Linux**: the phone's own modem firmware runs in a userspace runtime
   (e72rt), with GPRS data, a flight recorder and replay on the PC;
 - **calls and SMS** through the same firmware (`e72-phoned`), with the Phone and Messages apps;
+- **GPS** through the same firmware: `e72-gps` opens a positioning session and writes NMEA (to stdout or
+  to a pseudo-terminal for gpsd);
 - **sound** through the modem DSP, with an ALSA bridge;
 - **Wi-Fi without a PC step**: the loader takes the wl1251 firmware and calibration out of the phone's
   own ROM and the MAC from the modem, onto the card (`tools/e72-wlan-extract.py` does the same from a
@@ -37,7 +39,7 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `rootfs/` | SD card rootfs (Alpine armhf) |
 | `gui/e72shell/` | the desktop (LVGL, C); `lang/` interface languages |
 | `gui/lvgl-bench/` | LVGL speed test on the phone |
-| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, calls and SMS daemon, a snapshot of the peripheral set-up) |
+| `utils/` | C helpers on the phone (lights, CPU speed, mobile data daemon, calls and SMS daemon, GPS client, a snapshot of the peripheral set-up) |
 | `audio/` | sound through the modem DSP: `dsppcm` (the DSP's PCM ring), `e72pcm` (test tone), `e72-audiod` (ALSA bridge); GPL-2.0 |
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
 | `browser/` | NetSurf for the framebuffer (its own Alpine build container) |
@@ -86,7 +88,8 @@ or an `Image` with Wi-Fi firmware built in.
 | Camera: photos up to 5 Mpix, video up to VGA (Motion JPEG; 320x240 at 21 fps in good light), autofocus, LED flash, image settings (`e72shell --camera`) | 🔶 works; the camera's kernel modules and the app go to the SD card by hand for now; no front camera yet |
 | Gallery: photos and videos by day, four views, zoom, playback, delete (`e72shell --gallery`) | ✅ |
 | Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
-| Bluetooth, GPS, FM radio | ❌ |
+| GPS: the modem firmware drives the receiver through e72rt (loads its ROM patch, starts it); `e72-gps` gives NMEA (`e72-gps -p /dev/gps0`, then `gpsd -n /dev/gps0`) | 🔶 the receiver runs; no position fix seen yet (tried only indoors at night) |
+| Bluetooth, FM radio | ❌ |
 | GSM / 3G mode switch | ❌ only from Symbian |
 
 Planned next: long idle runs of the modem at 450 and 597 MHz (does the 0x23 DSP fault follow the CPU
