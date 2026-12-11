@@ -11,6 +11,7 @@
 #   ./build.sh sdl        SDL2 on the framebuffer, DOSBox, ScummVM -> out/gui/sdl, out/gui/games
 #   ./build.sh gui-bench  LVGL benchmark (gui/lvgl-bench) -> out/gui/
 #   ./build.sh browser    NetSurf (browser/: its own Alpine container) -> out/gui/browser/
+#   ./build.sh navit      Navit (navit/: its own Alpine container) -> out/gui/navit/, maptool -> out/navit-host/
 #   ./build.sh shell      bash inside the container (for debugging)
 #   ./build.sh status     what is downloaded / built
 #   ./build.sh clean      remove the kernel build tree (dl/ and out/ stay)
@@ -51,9 +52,12 @@ if [ ! -d "$E72_RAPUYAMA/.git" ]; then
 	git clone -b e72 https://github.com/pahomov-and/rapuyama-linux.git "$E72_RAPUYAMA"
 fi
 
-# the browser builds in an Alpine container of its own (clang cross build), started from here
+# the browser and Navit build in Alpine containers of their own (clang cross build), started from here
 if [ "${1:-}" = browser ]; then
 	exec "$HERE/browser/make.sh"
+fi
+if [ "${1:-}" = navit ]; then
+	exec "$HERE/navit/make.sh"
 fi
 
 DC=(docker compose -f "$HERE/docker/compose.yaml")

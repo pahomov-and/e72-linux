@@ -33,8 +33,14 @@ static int kb = -1, ms = -1;
 static Uint32 last_scan_time;
 static int held, sticky, mod_alone_key, last_msc;
 static int rdx, rdy;
-/* what a pressed evdev key sent, for its release */
-static struct { SDL_Scancode sc; int wrap; } down_map[KEY_MAX + 1];
+/* what a pressed evdev key sent, for its release; when it was pressed; a release held back (below) */
+static struct { SDL_Scancode sc; int wrap; Uint32 t; int late; } down_map[KEY_MAX + 1];
+static int late_n;
+/* A release that comes within MIN_HOLD ms of its press waits for a later pump. sdl12-compat (1.2.76, also its
+ * main branch) keeps a key without text back until the next event, and on that key's own release checks its
+ * key repeat before letting the press out: the press then starts the repeat and nothing stops it. A press and
+ * its release in one pump (e72key; a tap while the app draws a slow frame) made Navit zoom or pan forever. */
+#define MIN_HOLD 30
 
 static const char *rows[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
 static const int rowbase[3] = { 16, 30, 44 };
@@ -115,6 +121,8 @@ void OFFSCREEN_InitInput(void)
     kb = open_by_name("keyboard");
     ms = open_by_name("optical navi");
     held = sticky = 0;
+    late_n = 0;
+    SDL_memset(down_map, 0, sizeof(down_map));
 }
 
 void OFFSCREEN_QuitInput(void)
@@ -125,6 +133,25 @@ void OFFSCREEN_QuitInput(void)
 }
 
 static void key(int down, SDL_Scancode sc) { SDL_SendKeyboardKey(down ? SDL_PRESSED : SDL_RELEASED, sc); }
+static void wrap(int down, int w);
+
+static void release(int kc)
+{
+    key(0, down_map[kc].sc);
+    wrap(0, down_map[kc].wrap);
+    down_map[kc].sc = SDL_SCANCODE_UNKNOWN;
+    if (down_map[kc].late) {
+        down_map[kc].late = 0;
+        late_n--;
+    }
+}
+
+static void release_late(Uint32 now)
+{
+    int kc;
+    for (kc = 0; late_n > 0 && kc <= KEY_MAX; kc++)
+        if (down_map[kc].late && now - down_map[kc].t >= MIN_HOLD) release(kc);
+}
 
 static void wrap(int down, int w)
 {
@@ -174,13 +201,16 @@ static void keypad_event(const struct input_event *ev)
         return;
     }
     if (ev->value == 0) {   /* release what the press sent */
-        if (down_map[kc].sc != SDL_SCANCODE_UNKNOWN) {
-            key(0, down_map[kc].sc);
-            wrap(0, down_map[kc].wrap);
-            down_map[kc].sc = SDL_SCANCODE_UNKNOWN;
+        if (down_map[kc].sc != SDL_SCANCODE_UNKNOWN && !down_map[kc].late) {
+            if (SDL_GetTicks() - down_map[kc].t < MIN_HOLD) {
+                down_map[kc].late = 1;
+                late_n++;
+            } else
+                release(kc);
         }
         return;
     }
+    if (ev->value == 1 && down_map[kc].late) release(kc);   /* pressed again before its release went out */
     mod_alone_key = 0;
     mods = held | sticky;
 
@@ -222,6 +252,7 @@ static void keypad_event(const struct input_event *ev)
         wrap(1, w);
         down_map[kc].sc = sc;
         down_map[kc].wrap = w;
+        down_map[kc].t = SDL_GetTicks();
         sticky = 0;
     }
     key(1, sc);   /* autorepeat (value 2) repeats the key */
@@ -254,6 +285,7 @@ void OFFSCREEN_PumpEvents(_THIS)
         last_scan_time = now;
         ms = open_by_name("optical navi");
     }
+    if (late_n) release_late(now);
     while (kb >= 0 && (n = read(kb, ev, sizeof(ev))) > 0)
         for (i = 0; i < (int)(n / sizeof(ev[0])); i++) keypad_event(&ev[i]);
     while (ms >= 0 && (n = read(ms, ev, sizeof(ev))) > 0)

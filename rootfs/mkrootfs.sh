@@ -79,6 +79,8 @@ if [ -n "$G" ] && [ -x "$G/e72shell" ]; then
 	done
 	# the browser (./build.sh browser): NetSurf with its resources, started by e72-browser
 	[ -x "$G/browser/root/usr/bin/netsurf-fb" ] && cp -a "$G/browser/root/." "$S/"
+	# navigation (./build.sh navit): Navit with the E72's navit.xml, started by e72-navit
+	[ -x "$G/navit/root/usr/bin/navit" ] && cp -a "$G/navit/root/." "$S/"
 	# C utilities (utils/); e72-lights replaces the upstream shell loop at /bin
 	for b in "$G"/bin/*; do
 		[ -f "$b" ] || continue

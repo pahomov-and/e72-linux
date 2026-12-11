@@ -13,6 +13,9 @@
  *   e72-cellpos resolve              cells met but not located yet: ask BeaconDB for each (ONLINE=on, at
  *                                    most 20)
  *   e72-cellpos stats                what is known: database cells, learned cells and access points
+ *   e72-cellpos country              the country of the network in use: ISO 3166 code from the serving
+ *                                    cell's MCC (e72-navit: the country Navit searches first); exit 1 if
+ *                                    no cell or an MCC not in the table
  * Writes nothing of its own but the database and, for `resolve`, the learned file. */
 #define _GNU_SOURCE
 #include "e72-loc.h"
@@ -224,6 +227,37 @@ static int lookup(void)
 	return 0;
 }
 
+/* ITU-T E.212 mobile country codes -> ISO 3166-1 alpha-2: Europe in full, the larger countries elsewhere */
+static const struct { unsigned short mcc; char cc[3]; } mcc_cc[] = {
+	{202, "GR"}, {204, "NL"}, {206, "BE"}, {208, "FR"}, {212, "MC"}, {213, "AD"}, {214, "ES"}, {216, "HU"},
+	{218, "BA"}, {219, "HR"}, {220, "RS"}, {221, "XK"}, {222, "IT"}, {225, "VA"}, {226, "RO"}, {228, "CH"},
+	{230, "CZ"}, {231, "SK"}, {232, "AT"}, {234, "GB"}, {235, "GB"}, {238, "DK"}, {240, "SE"}, {242, "NO"},
+	{244, "FI"}, {246, "LT"}, {247, "LV"}, {248, "EE"}, {250, "RU"}, {255, "UA"}, {257, "BY"}, {259, "MD"},
+	{260, "PL"}, {262, "DE"}, {266, "GI"}, {268, "PT"}, {270, "LU"}, {272, "IE"}, {274, "IS"}, {276, "AL"},
+	{278, "MT"}, {280, "CY"}, {282, "GE"}, {283, "AM"}, {284, "BG"}, {286, "TR"}, {288, "FO"}, {290, "GL"},
+	{292, "SM"}, {293, "SI"}, {294, "MK"}, {295, "LI"}, {297, "ME"},
+	{302, "CA"}, {310, "US"}, {311, "US"}, {312, "US"}, {313, "US"}, {314, "US"}, {315, "US"}, {316, "US"},
+	{334, "MX"}, {400, "AZ"}, {401, "KZ"}, {404, "IN"}, {405, "IN"}, {410, "PK"}, {413, "LK"}, {418, "IQ"},
+	{419, "KW"}, {420, "SA"}, {424, "AE"}, {425, "IL"}, {426, "BH"}, {427, "QA"}, {432, "IR"}, {434, "UZ"},
+	{436, "TJ"}, {437, "KG"}, {438, "TM"}, {440, "JP"}, {441, "JP"}, {450, "KR"}, {452, "VN"}, {454, "HK"},
+	{460, "CN"}, {466, "TW"}, {470, "BD"}, {502, "MY"}, {505, "AU"}, {510, "ID"}, {515, "PH"}, {520, "TH"},
+	{525, "SG"}, {530, "NZ"}, {602, "EG"}, {603, "DZ"}, {604, "MA"}, {605, "TN"}, {621, "NG"}, {655, "ZA"},
+	{716, "PE"}, {722, "AR"}, {724, "BR"}, {730, "CL"}, {732, "CO"},
+};
+
+static int country(void)
+{
+	struct loc_cell c;
+	if (loc_serving_cell(&c))
+		return 1;
+	for (size_t i = 0; i < sizeof(mcc_cc) / sizeof(mcc_cc[0]); i++)
+		if (mcc_cc[i].mcc == c.mcc) {
+			puts(mcc_cc[i].cc);
+			return 0;
+		}
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "import"))
@@ -234,10 +268,12 @@ int main(int argc, char **argv)
 		return resolve();
 	if (argc == 2 && !strcmp(argv[1], "stats"))
 		return stats();
+	if (argc == 2 && !strcmp(argv[1], "country"))
+		return country();
 	if (argc == 2 && !strcmp(argv[1], "-v"))
 		verbose = 1;
 	else if (argc != 1) {
-		fprintf(stderr, "usage: e72-cellpos [-v] | import <csv[.gz]> | fetch [token] [mcc] | resolve | stats\n");
+		fprintf(stderr, "usage: e72-cellpos [-v] | import <csv[.gz]> | fetch [token] [mcc] | resolve | stats | country\n");
 		return 2;
 	}
 	return lookup();

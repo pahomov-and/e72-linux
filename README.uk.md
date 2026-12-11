@@ -43,6 +43,7 @@ fluffleswaffles/rapuyama-linux); обидва в гілці `e72`, поруч і
 | `audio/` | звук через DSP модема: `dsppcm` (PCM-кільце DSP), `e72pcm` (тестовий тон), `e72-audiod` (міст ALSA); GPL-2.0 |
 | `sdl/` | SDL2 на фреймбуфері (e72fb) для DOSBox, ScummVM та ігор |
 | `browser/` | NetSurf для фреймбуфера (власний контейнер збирання на Alpine) |
+| `navit/` | навігація Navit для телефона (власний контейнер збирання на Alpine), її `navit.xml`, карти з OpenStreetMap (`navit/maps.sh`) |
 | `tools/` | інструменти для хоста (оболонка через USB serial, передавання файлів, знімки екрана, ssh через один мережевий інтерфейс, видобування Wi-Fi з дампа RAM, аналіз записів у `tools/rec/`) |
 | `device/` | невеликі статичні утиліти, що працюють на телефоні |
 | `docs/` | документація (англійською та українською) |
@@ -58,6 +59,8 @@ fluffleswaffles/rapuyama-linux); обидва в гілці `e72`, поруч і
 ./build.sh cell       # ядро зі стеком модема, e72rt, модулі → ../var/out/cell/
 ./build.sh rootfs-sd  # робочий стіл, SDL і rootfs для SD-карти → ../var/out/rootfs/
 ./build.sh browser    # NetSurf → ../var/out/gui/browser/
+./build.sh navit      # Navit → ../var/out/gui/navit/; maptool для цього ПК
+navit/maps.sh europe/liechtenstein   # карта з Geofabrik → ../var/out/navit-maps/liechtenstein.bin, для /card/maps/
 ```
 
 Далі див. `docs/build.md`. Не поширюйте зібрані `.sis` (код upstream без ліцензії)
@@ -90,6 +93,7 @@ fluffleswaffles/rapuyama-linux); обидва в гілці `e72`, поруч і
 | Галерея: фото й відео за днями, чотири вигляди, збільшення, відтворення, видалення (`e72shell --gallery`) | ✅ |
 | Ігри: ScummVM, DOSBox, текстові пригоди, ігри BSD | ✅ без звуку |
 | GPS: приймачем керує прошивка модема через e72rt (завантажує його патч ROM, запускає); служба місця, що переходить на Wi-Fi і мобільну мережу (вивчене телефоном, OpenCellID, BeaconDB онлайн), коли GPS не має рішення чи вимкнений, і працює без інтернету з вивченим; застосунок GPS, розділ у Settings, значок у рядку стану; NMEA для інших програм на `/dev/gps0` (`gpsd -n /dev/gps0`) | 🔶 місце за Wi-Fi / сотою працює (±80 м без інтернету за вивченими точками); приймач GPS працює, супутникового рішення ще не було (лише в приміщенні) |
+| Навігація: Navit з офлайн-картами OpenStreetMap, маршрути авто, велосипедом чи пішки, голосові підказки (espeak-ng), місце від служби місця (GPS, інакше Wi-Fi / сота) | 🔶 працює з тестовою картою (пошук, маршрути, ведення з демо-машиною); у дорозі ще не пробували |
 | Bluetooth, FM-радіо | ❌ |
 | Перемикання GSM / 3G | ❌ лише з Symbian |
 

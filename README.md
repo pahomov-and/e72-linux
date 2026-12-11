@@ -43,6 +43,7 @@ fluffleswaffles/rapuyama-linux); both on branch `e72`, checked out next to this 
 | `audio/` | sound through the modem DSP: `dsppcm` (the DSP's PCM ring), `e72pcm` (test tone), `e72-audiod` (ALSA bridge); GPL-2.0 |
 | `sdl/` | SDL2 on the framebuffer (e72fb) for DOSBox, ScummVM and games |
 | `browser/` | NetSurf for the framebuffer (its own Alpine build container) |
+| `navit/` | Navit navigation for the phone (its own Alpine build container), its `navit.xml`, maps from OpenStreetMap (`navit/maps.sh`) |
 | `tools/` | host tools (USB serial shell, file push, screenshots, ssh through one network interface, Wi-Fi extraction from a RAM dump, recorder analysis in `tools/rec/`) |
 | `device/` | small static tools that run on the phone |
 | `docs/` | documentation (English and Ukrainian) |
@@ -58,6 +59,8 @@ Nothing vendor-owned is in this repository. Downloads, build trees and results g
 ./build.sh cell       # the kernel with the modem stack, e72rt, modules → ../var/out/cell/
 ./build.sh rootfs-sd  # the desktop, SDL and the SD card rootfs → ../var/out/rootfs/
 ./build.sh browser    # NetSurf → ../var/out/gui/browser/
+./build.sh navit      # Navit → ../var/out/gui/navit/; maptool for this PC
+navit/maps.sh europe/liechtenstein   # a map from Geofabrik → ../var/out/navit-maps/liechtenstein.bin, for /card/maps/
 ```
 
 Then see `docs/build.md`. Do not redistribute the built `.sis` (upstream code without a licence)
@@ -90,6 +93,7 @@ or an `Image` with Wi-Fi firmware built in.
 | Gallery: photos and videos by day, four views, zoom, playback, delete (`e72shell --gallery`) | ✅ |
 | Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
 | GPS: the modem firmware drives the receiver through e72rt (loads its ROM patch, starts it); a location service that falls back to Wi-Fi and the cell network (learned by the phone, OpenCellID, BeaconDB online) when the GPS has no fix or is off, and works offline with what it learned; GPS app, Settings section, status bar icon; NMEA for other programs on `/dev/gps0` (`gpsd -n /dev/gps0`) | 🔶 Wi-Fi / cell positions work (±80 m offline from learned access points); the GPS receiver runs, no satellite fix seen yet (only indoors) |
+| Navigation: Navit with offline OpenStreetMap maps, routes by car, bicycle or on foot, spoken turns (espeak-ng), the position of the location service (GPS, else Wi-Fi / cell) | 🔶 works with a test map (search, routes, guidance with a demo vehicle); not tried on the road yet |
 | Bluetooth, FM radio | ❌ |
 | GSM / 3G mode switch | ❌ only from Symbian |
 

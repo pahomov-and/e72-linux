@@ -109,6 +109,10 @@ keyboard only. Measured: LVGL uses ~10 % CPU and 2.2 MB RAM (see `docs/gui-lvgl-
   Shift/Ctrl/Alt, Fn+arrows = PgUp/PgDn/Home/End), mouse = "E72 optical navi" (uinput from e72shell),
   Navi center (scan 60) = left button, keyboard Enter (scan 42) = Enter; a one-shot Shift before Space
   stays Shift+Space (the layout switch); Sym tapped alone = the Menu key (held: Fn). Sound: dummy.
+  A key released within 30 ms of its press (a tap during a slow frame, `e72key`) is released at a later
+  pump: sdl12-compat (1.2.76, its main branch too) holds a key without text back until the next event, and on
+  that key's own release checks its key repeat before it lets the press out, so the press started a repeat that
+  never stopped (Navit zoomed out to the whole world).
 - Launch: `e72-sdl <program>` (LD_LIBRARY_PATH + SDL_VIDEODRIVER=offscreen). Alpine's stock SDL2 is left untouched.
 - Build: `./build.sh sdl` — zig cc 0.13 (arm-linux-musleabihf, ARM1176), linked against musl from the rootfs
   (`-lmuslalpine`: zig 0.13's libc stub lacks the time64 symbols), patchelf strips extra NEEDED entries.
@@ -476,7 +480,8 @@ GPS, online or offline.
 - **OpenCellID:** with a token the service downloads the serving cell's country into
   `/var/lib/e72-location/cells.bin` and brings it up to date every 30 days (`e72-cellpos fetch`); by hand:
   `e72-cellpos fetch [token] [mcc]` or `e72-cellpos import <file.csv.gz>`. `e72-cellpos stats` shows what is
-  known, `e72-cellpos` one position, `e72-cellpos resolve` asks online for cells met but not located.
+  known, `e72-cellpos` one position, `e72-cellpos resolve` asks online for cells met but not located,
+  `e72-cellpos country` prints the network's country (ISO code from the serving cell's MCC; for Navit).
 - 3G cells: their layout is not known yet (cells are read on 2G only; Wi-Fi works either way).
 - **Battery:** the receiver uses power while GPS is on; Location without it costs a Wi-Fi scan and a cell
   query now and then.
@@ -508,6 +513,48 @@ The Mail shortcut (`apps/mail.desktop`, after Messages; Mail accounts next to it
   `open <url>` line on the FIFO `/run/e72shell.open` (root only, made by the shell at start). The shell runs the
   browser full-screen as a shortcut would and comes back to the tab when it ends. `e72-open -p` is the picker:
   the links of a message on stdin. Without the desktop the link is printed.
+
+## Navigation (done, `navit/`, `rootfs/overlay/usr/bin/e72-navit`, 2026-12-11)
+
+The Navigation shortcut (`apps/navit.desktop`, after GPS; the trackpad as a pointer, high CPU) runs `e72-navit`:
+**Navit 0.5.6** full-screen through e72-sdl (SDL 1.2 graphics on sdl12-compat), offline OpenStreetMap maps,
+routes by car (fastest, shortest), bicycle or on foot, spoken turns.
+
+- **Build:** `./build.sh navit` → `navit/make.sh`: the GitHub release (sha256 checked), `navit/patches/`, then
+  `navit/build.sh` in an x86_64 Alpine 3.24 container: clang cross-compiles for armhf against an Alpine armhf
+  sysroot (SDL graphics, internal GUI, FreeType, binfile maps, NMEA from a file, speech through a command; no
+  GTK/Qt/OpenGL/D-Bus), and maptool is built for the PC. `CMAKE_ENABLE_EXPORTS`: with the 3.5 policies CMake
+  no longer exports the program's symbols and the plugins would not load. The result (13 MB) goes into the
+  rootfs by `mkrootfs.sh`; the phone needs `sdl_image` and `espeak-ng` (`rootfs/packages.txt`).
+- **Patches:** `0001` Navit opens its NMEA source again every 5 s while it is missing (the location service makes
+  `/dev/gps0` anew when it restarts); `0002` coordinates are read with strtod: musl's sscanf, as C asks, takes
+  the E of `9.5090E` for an exponent and fails, the longitude stayed unset and Navit stopped on an assertion
+  when it was set as the destination; `0003` the E72 keyboard: Shift+Space switches between the Latin and the
+  Ukrainian layout (the letters printed on the keys, as e72shell and NetSurf; Alt gives ї, ґ, ...), and any
+  Unicode character is passed on (the stock code dropped everything above ASCII).
+- **Configuration** (`navit/navit.xml` → `/usr/share/navit/navit.xml`; Navit's own as `navit.xml.dist`; a
+  `~/.navit/navit.xml` replaces it): SDL 320×240 32 bpp, the internal GUI's small profile without the on-screen
+  keyboard, on the map the next turn and the distance to it, the street, what is left and the arrival time
+  (while a route is set), the speed, zoom buttons for the pointer; the vehicle is NMEA from `/dev/gps0` (the
+  location service: GPS, else the Wi-Fi / cell estimate as GGA quality 6), profiles car, car_shortest, bike,
+  pedestrian (Settings → Vehicle). The SDL graphics do not scale images: the plain `<name>.png` icons over
+  64 px (a 200×200 government building covered half the screen) are replaced by their 32×32 version, the SVGs
+  (SDL_image 1.2 cannot read them) are dropped.
+- **`e72-navit`** writes `~/.navit/e72/`: one `map-N.xml` per `*.bin` in `/card/maps` and `/var/lib/navit/maps`
+  (Navit's binfile map takes only the first file of a wildcard), `speech.xml` (espeak-ng in the desktop's
+  language; Navit passes the text as one argument, no shell). `LANG` = the desktop's language with the country of
+  the network: `e72-cellpos country` (the serving cell's MCC → ISO code) — Navit searches towns in that country
+  first (its tracking gives no country); without a cell en_US / uk_UA.
+- **Keys:** arrows move the map or the highlight in a menu, Enter opens the menu (or a click with the trackpad),
+  Esc goes back, Fn+Up / Fn+Down zoom out / in; in a text field Shift+Space switches the layout.
+- **Maps:** `navit/maps.sh <Geofabrik path> [name]` on the PC: the extract (`.md5` checked) into
+  `$E72_VAR/dl/maps/`, maptool in the Alpine container → `$E72_VAR/out/navit-maps/<name>.bin`; copy it to
+  `/card/maps/` on the phone. Liechtenstein: 3.4 MB extract → 2.7 MB map in 4 s.
+- **Checked on the phone (Liechtenstein, a demo vehicle):** the map draws, zoom, menus, town search ("V" →
+  Vaduz, Valüna-Säss, ...; Latin input matches only Latin names: Navit has no Cyrillic transliteration),
+  coordinates as the destination, a route by car with guidance (next turn, 2.8 km, arrival time, 40 km/h);
+  the real configuration reads `/dev/gps0`. Navit: 9–14 MB RSS, ~1% CPU idle on the map. Not yet: a drive or
+  walk with a GPS fix, the voice heard on the road, a large map (a country) for speed and memory.
 
 ## Battery charge limit (2026-12-06)
 

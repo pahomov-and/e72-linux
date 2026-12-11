@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Navigation
+Comment=Navit: offline maps and routes by car, bicycle or on foot
+Exec=e72-navit
+Icon=gps
+Categories=Utility;
+X-E72-Trackpad=pointer
+X-E72-CPU=high

@@ -28,6 +28,8 @@ libcurl libssl3 libcrypto3 libjpeg-turbo libpng libwebp libexpat zlib freetype s
 elinks
 neomutt   # Mail (utils/e72-mail.c): IMAP/SMTP in a terminal tab
 curl   # HTTPS for e72-cellpos (the online cell / Wi-Fi lookup): the boot busybox 1.31 wget cannot do TLS here
+# Navigation: Navit (navit/, built by ./build.sh navit; it also needs glib, freetype, fontconfig and sdl12-compat)
+sdl_image espeak-ng
 
 # sound: aplay/speaker-test (ALSA goes through the snd-aloop card and e72-audiod into the modem DSP)
 alsa-utils

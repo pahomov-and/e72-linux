@@ -1,0 +1,32 @@
+#!/bin/sh
+# e72-navit: Navit (navit/, ./build.sh navit) on the E72 screen through e72-sdl: offline maps, routes by car,
+# bicycle or on foot, spoken turns.
+#   maps      every *.bin in /card/maps and /var/lib/navit/maps (OpenStreetMap, made on a PC by navit/maps.sh)
+#   position  /dev/gps0 of the location service (Settings > GPS and location; GPS, otherwise Wi-Fi and cells)
+#   speech    espeak-ng, in the desktop's language (/etc/e72-lang.conf)
+# Writes ~/.navit/e72/ (one map-N.xml per map, speech.xml) for /usr/share/navit/navit.xml; Navit keeps its own
+# state in ~/.navit (center, destinations, bookmarks).
+D="$HOME/.navit/e72"
+mkdir -p "$D" || exit 1
+rm -f "$D"/map-*.xml
+n=0
+for b in /card/maps/*.bin /var/lib/navit/maps/*.bin; do
+	[ -f "$b" ] || continue
+	case "$b" in *[\"\&\<\>]*) echo "e72-navit: skipped (name): $b" >&2; continue ;; esac
+	n=$((n + 1))
+	printf '<map type="binfile" enabled="yes" data="%s"/>\n' "$b" > "$D/map-$n.xml"
+done
+[ "$n" -gt 0 ] || echo "e72-navit: no maps in /card/maps" >&2
+
+# LANG: the language of the desktop; its country part is the one Navit searches towns in first: the network's
+# (the serving cell's MCC), else the language's
+l=$(sed -n 's/^LANG=\([a-z]*\).*/\1/p' /etc/e72-lang.conf 2>/dev/null)
+c=$(e72-cellpos country 2>/dev/null)
+case "$l" in
+uk) export LANG=uk_${c:-UA}.UTF-8 LANGUAGE=uk; v=uk ;;
+*) export LANG=en_${c:-US}.UTF-8 LANGUAGE=en; v=en ;;
+esac
+# argv, no shell: Navit puts the whole text in place of %s
+printf '<speech type="cmdline" data="espeak-ng -v %s -s 150 %%s" cps="12"/>\n' "$v" > "$D/speech.xml"
+
+exec e72-sdl navit

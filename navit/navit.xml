@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+	Navit on the Nokia E72 (installed as /usr/share/navit/navit.xml; a ~/.navit/navit.xml of your own is read
+	instead). Started by e72-navit, which writes the parts that change into ~/.navit/e72/ first:
+	  map-*.xml    one per map: every *.bin in /card/maps and /var/lib/navit/maps (navit/maps.sh makes them)
+	  speech.xml   espeak-ng in the desktop's language
+	Screen: SDL 1.2 (sdl12-compat on the e72fb SDL2, e72-sdl), 320x240. Keys: the arrows move the map or the
+	highlight in a menu, Enter (or a click with the trackpad pointer) opens the menu, Esc goes back, Fn+Up/Down
+	zooms out/in; in a text field Shift+Space switches between the Latin and the Ukrainian layout. Position: NMEA of the location service on /dev/gps0 (e72-gps -d: GPS, otherwise Wi-Fi and
+	cells as an estimate), opened again every 5 s while it is not there (patches/0001).
+	The rest follows Navit's own navit.xml (0.5.6); see https://wiki.navit-project.org/index.php/Configuration
+-->
+<!DOCTYPE config SYSTEM "navit.dtd">
+<config xmlns:xi="http://www.w3.org/2001/XInclude">
+	<plugins>
+		<plugin path="$NAVIT_LIBDIR/*/${NAVIT_LIBPREFIX}lib*.so" ondemand="yes"/>
+		<plugin path="$NAVIT_LIBDIR/*/${NAVIT_LIBPREFIX}libgraphics_null.so" active="no"/>
+	</plugins>
+	<debug name="global" dbg_level="error"/>
+	<debug name="segv" level="0"/>
+	<debug name="timestamps" level="0"/>
+	<!-- center: the first start only (then ~/.navit/center.txt); the position takes over once there is one -->
+	<navit center="30.5234 50.4501" zoom="32" tracking="1" orientation="-1" recent_dest="50" drag_bitmap="0"
+		default_layout="Car" autozoom_active="1" imperial="0">
+		<graphics type="sdl" w="320" h="240" bpp="32" flags="1" frame="0"/>
+		<!-- no on-screen keyboard: the E72 has its own (Shift+Space: Ukrainian / Latin, patches/0003) -->
+		<gui type="internal" enabled="yes" keyboard="0"><![CDATA[
+			<html>
+			<a name='Main Menu'><text>Main menu</text>
+				<a href='#Actions'><img src='gui_actions'>Actions</img></a>
+				<img cond='flags&amp;2' src='gui_map' onclick='back_to_map()'><text>Show
+Map</text></img>
+				<a href='#Settings'><img src='gui_settings'><text>Settings</text></img></a>
+				<a href='#Route'><img src='gui_settings'><text>Route</text></img></a>
+				<a href='#Tools'><img src='gui_tools'><text>Tools</text></img></a>
+				<img src='gui_quit' onclick='quit()'><text>Quit</text></img>
+			</a>
+			<a name='Actions'><text>Actions</text>
+				<img src='gui_bookmark' onclick='bookmarks()'><text>Bookmarks</text></img>
+				<img src='gui_formerdests' onclick='formerdests()'><text>Former
+Destinations</text></img>
+				<img cond='click_coord_geo' src='gui_map' onclick='position(click_coord_geo,_("Map Point"),8|16|32|64|256)'><script>write(click_coord_geo)</script></img>
+				<img cond='position_coord_geo' src='gui_vehicle' onclick='position(position_coord_geo,_("Vehicle Position"),8|32|64|128|256)'><script>write(position_coord_geo)</script></img>
+				<img src='gui_town' onclick='town()'><text>Town</text></img>
+				<img src='gui_map' onclick='enter_coord()'><text>Coordinates</text></img>
+				<img cond='navit.route.route_status&amp;1' src='gui_stop' onclick='abort_navigation();refresh()'><text>Stop
+Navigation</text></img>
+			</a>
+			<a name='Settings'><text>Settings</text>
+				<a href='#Settings Display'><img src='gui_display'><text>Display</text></img></a>
+				<img src='gui_maps' onclick='setting_maps()'><text>Maps</text></img>
+				<img src='gui_vehicle' onclick='setting_vehicle()'><text>Vehicle</text></img>
+				<img src='gui_rules' onclick='setting_rules()'><text>Rules</text></img>
+			</a>
+			<a name='Settings Display'><text>Display</text>
+				<a href='#Settings Layouts'><img src='gui_display'><text>Layout</text></img></a>
+				<img cond='navit.autozoom_active==0' src='gui_zoom_auto' onclick='navit.autozoom_active=1;redraw_map();back_to_map()'><text>Auto zoom</text></img>
+				<img cond='navit.autozoom_active==1' src='gui_zoom_manual' onclick='navit.autozoom_active=0;redraw_map();back_to_map()'><text>Manual zoom</text></img>
+				<a href='#Settings Layers'><img src='gui_layers'><text>Layers</text></img></a>
+			</a>
+			<a name='Tools'><text>Tools</text>
+				<a href='#Satellite Status'><img src='gui_vehicle'><text>Satellite Status</text></img></a>
+				<a href='#NMEA Data'><img src='gui_tools'><text>NMEA Data</text></img></a>
+				<img src='gui_actions' onclick='locale()'><text>Show Locale</text></img>
+				<img src='gui_about' onclick='about()'><text>About</text></img>
+			</a>
+			<a name='Route'><text>Route</text>
+				<img cond='navit.route.route_status&amp;1' src='gui_zoom_route' onclick='navit.zoom_to_route();redraw_map();back_to_map()'><text>Zoom to route</text></img>
+				<img src='gui_actions' onclick='route_description()'><text>Description</text></img>
+				<img cond='navit.waypoints_flag &amp;&amp; (navit.route.route_status&amp;1)' src='cursor_still' onclick='waypoints()'><text>Waypoints</text></img>
+				<img cond='navit.waypoints_flag &amp;&amp; (navit.route.route_status&amp;1)' src='gui_stop' onclick='navit.route_remove_last_waypoint()'><text>Drop last
+Waypoint</text></img>
+			</a>
+			<a name='Map Point'><text>Map Point</text>
+				<script>position(click_coord_geo,_("Map Point"),8|16|32|64|256)</script>
+			</a>
+			<a name='Settings Layouts' class='clist' refresh_cond='navit.layout'><text>Layout</text>
+				<script>
+					foreach(layout;navit.layout)
+						img("centry", navit.layout==layout?"gui_active":"gui_inactive", layout.name,
+							"", "navit.layout=navit.layout[@name==%{se}*]", layout.name);
+				</script>
+			</a>
+			<a name='Settings Layers' class='clist'><text>Layers</text>
+				<script>
+					foreach(layer;navit.layout.layer)
+						if (layer.name)
+							img("centry",layer.active?"gui_active":"gui_inactive",layer.name,
+							"","navit.layout.layer[@name==%{se}].active=%{d}*",layer.name,!layer.active,"redraw_map();refresh();");
+				</script>
+			</a>
+			<a name='Settings Vehicles' class='clist'><text>Vehicle</text>
+				<script>
+					foreach(vehicle;navit.vehicle)
+						img("centry",navit.vehicle==vehicle?"gui_active":"gui_inactive",vehicle.name,
+							"name=%{se};menu(\"#Settings Vehicle\")",vehicle.name);
+				</script>
+			</a>
+			<a name='Settings Vehicle' class='clist'><script>write(name)</script>
+				<script>
+					foreach(vehicle;navit.vehicle)
+						if (vehicle.name == name) {
+							if (vehicle!=navit.vehicle)
+								img("centry","gui_active","Set as active",
+									"","navit.vehicle=navit.vehicle[@name==%{se}*]",name);
+							foreach(vehicleprofile;navit.vehicleprofile)
+								img("centry",vehicle.profilename==vehicleprofile.name?"gui_active":"gui_inactive",vehicleprofile.name,
+									"","navit.vehicle[@name=%{se}].profilename=%{se}*",name,vehicleprofile.name,"refresh()");
+						}
+				</script>
+			</a>
+			<a name='Satellite Status' class='clist'><text>Satellite Status</text>
+				<script>satellite_status_page()</script>
+			</a>
+			<a name='NMEA Data' class='clist'><text>NMEA Data</text>
+				<script>nmea_data_page()</script>
+			</a>
+			</html>
+		]]></gui>
+
+		<!-- On the map, for 320x240: the next turn and the distance to it, the street, what is left and the
+		     arrival time (while a route is set), the speed, zoom buttons for the pointer -->
+		<osd enabled="yes" type="navigation_next_turn" x="0" y="0" w="44" h="44" background_color="#00000099"
+			enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="text" label="${navigation.item[1].length[named]}" x="0" y="44" w="44" h="16"
+			font_size="160" background_color="#00000099" enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="text" label="${navigation.item[1].street_name}" x="44" y="0" w="276" h="18"
+			font_size="180" align="4" background_color="#00000099" enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="text" label="${navigation.item.destination_length[named]}  ${navigation.item.destination_time[arrival]}"
+			x="0" y="-18" w="210" h="18" font_size="180" align="4" background_color="#00000099"
+			enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="text" label="${vehicle.position_speed}" x="-80" y="-18" w="80" h="18" font_size="180"
+			align="8" background_color="#00000099"/>
+		<osd enabled="yes" type="button" x="-34" y="60" w="32" h="32" command="zoom_in()" src="zoom_in.png"/>
+		<osd enabled="yes" type="button" x="-34" y="100" w="32" h="32" command="zoom_out()" src="zoom_out.png"/>
+		<traffic type="null"/>
+
+		<vehicle name="E72" profilename="car" enabled="yes" active="1" follow="1" source="file:/dev/gps0">
+			<log enabled="no" type="gpx" attr_types="position_time_iso8601,position_direction,position_speed,profilename,position_radius"
+				data="track_%Y%m%d-%%i.gpx" flush_size="1000" flush_time="30"/>
+		</vehicle>
+		<vehicle name="Demo" profilename="car" enabled="no" source="demo://"/>
+		<tracking cdf_histsize="0"/>
+
+		<vehicleprofile name="car" route_depth="4:25%,8:40000,18:10000" flags="0x4000000" flags_forward_mask="0x4040002" flags_reverse_mask="0x4040001" maxspeed_handling="0" route_mode="0" static_speed="5" static_distance="25">
+			<roadprofile item_types="street_0,street_1_city,living_street,street_service,track_gravelled,track_unpaved,street_parking_lane" speed="10" route_weight="10"/>
+			<roadprofile item_types="street_2_city,track_paved" speed="30" route_weight="30"/>
+			<roadprofile item_types="street_3_city" speed="40" route_weight="40"/>
+			<roadprofile item_types="street_4_city" speed="50" route_weight="50"/>
+			<roadprofile item_types="highway_city" speed="80" route_weight="80"/>
+			<roadprofile item_types="street_1_land" speed="60" route_weight="60"/>
+			<roadprofile item_types="street_2_land" speed="65" route_weight="65"/>
+			<roadprofile item_types="street_3_land" speed="70" route_weight="70"/>
+			<roadprofile item_types="street_4_land" speed="80" route_weight="80"/>
+			<roadprofile item_types="street_n_lanes" speed="120" route_weight="120"/>
+			<roadprofile item_types="highway_land" speed="120" route_weight="120"/>
+			<roadprofile item_types="ramp" speed="40" route_weight="40"/>
+			<roadprofile item_types="roundabout" speed="10" route_weight="10"/>
+			<roadprofile item_types="ferry" speed="40" route_weight="40"/>
+		</vehicleprofile>
+		<vehicleprofile name="car_shortest" flags="0x4000000" flags_forward_mask="0x4000002" flags_reverse_mask="0x4000001" maxspeed_handling="0" route_mode="0" static_speed="5" static_distance="25">
+			<roadprofile item_types="street_0,street_1_city,living_street,street_service,track_gravelled,track_unpaved,street_parking_lane" speed="10" route_weight="60"/>
+			<roadprofile item_types="street_2_city,track_paved" speed="30" route_weight="60"/>
+			<roadprofile item_types="street_3_city" speed="40" route_weight="60"/>
+			<roadprofile item_types="street_4_city" speed="50" route_weight="60"/>
+			<roadprofile item_types="highway_city" speed="80" route_weight="60"/>
+			<roadprofile item_types="street_1_land" speed="60" route_weight="60"/>
+			<roadprofile item_types="street_2_land" speed="65" route_weight="60"/>
+			<roadprofile item_types="street_3_land" speed="70" route_weight="60"/>
+			<roadprofile item_types="street_4_land" speed="80" route_weight="60"/>
+			<roadprofile item_types="street_n_lanes" speed="120" route_weight="60"/>
+			<roadprofile item_types="highway_land" speed="120" route_weight="60"/>
+			<roadprofile item_types="ramp" speed="40" route_weight="60"/>
+			<roadprofile item_types="roundabout" speed="10" route_weight="60"/>
+			<roadprofile item_types="ferry" speed="40" route_weight="60"/>
+		</vehicleprofile>
+		<vehicleprofile name="bike" route_depth="18:25%,18:40000" flags="0x40000000" flags_forward_mask="0x40000002" flags_reverse_mask="0x40000001" maxspeed_handling="1" route_mode="0" static_speed="5" static_distance="25">
+			<roadprofile item_types="track_paved,cycleway" speed="20" route_weight="20"/>
+			<roadprofile item_types="street_0,street_1_city,street_1_land,living_street" speed="20" route_weight="20"/>
+			<roadprofile item_types="street_pedestrian,footway" speed="17" route_weight="17"/>
+			<roadprofile item_types="street_service,street_parking_lane" speed="17" route_weight="15"/>
+			<roadprofile item_types="street_2_city,street_2_land" speed="20" route_weight="15"/>
+			<roadprofile item_types="street_3_city,street_3_land" speed="20" route_weight="15"/>
+			<roadprofile item_types="street_4_land,street_4_city" speed="20" route_weight="12"/>
+			<roadprofile item_types="street_n_lanes,ramp" speed="20" route_weight="10"/>
+			<roadprofile item_types="path,track_ground" speed="7" route_weight="7"/>
+			<roadprofile item_types="track_gravelled" speed="17" route_weight="12"/>
+			<roadprofile item_types="steps" speed="2" route_weight="2"/>
+			<roadprofile item_types="roundabout" speed="20" route_weight="10"/>
+			<roadprofile item_types="ferry" speed="40" route_weight="40"/>
+		</vehicleprofile>
+		<vehicleprofile name="pedestrian" route_depth="18:25%,18:10000" flags="0x80000000" flags_forward_mask="0x80000000" flags_reverse_mask="0x80000000" maxspeed_handling="1" route_mode="0" static_speed="3" static_distance="10">
+			<roadprofile item_types="footway,bridleway,path,steps" speed="5" route_weight="5"/>
+			<roadprofile item_types="hiking_mountain" speed="4" route_weight="4"/>
+			<roadprofile item_types="living_street,street_pedestrian" speed="5" route_weight="5"/>
+			<roadprofile item_types="track_gravelled,track_unpaved,track_grass,track_ground,hiking" speed="5" route_weight="5"/>
+			<roadprofile item_types="track_paved" speed="5" route_weight="5"/>
+			<roadprofile item_types="cycleway" speed="5" route_weight="5"/>
+			<roadprofile item_types="street_0,street_1_city,street_2_city" speed="5" route_weight="5"/>
+			<roadprofile item_types="street_3_city,street_4_city,street_service,street_parking_lane" speed="5" route_weight="5"/>
+			<roadprofile item_types="street_1_land,street_2_land" speed="5" route_weight="5"/>
+			<roadprofile item_types="street_3_land,street_4_land" speed="5" route_weight="5"/>
+			<roadprofile item_types="roundabout" speed="5" route_weight="5"/>
+			<roadprofile item_types="ferry" speed="40" route_weight="40"/>
+		</vehicleprofile>
+
+		<route destination_distance="50"/>
+		<navigation>
+			<announce type="street_0,street_1_city,street_parking_lane,living_street,street_service" level0="25" level1="100" level2="200" unit="m"/>
+			<announce type="street_2_city,street_3_city,street_4_city,ramp" level0="50" level1="200" level2="500" unit="m"/>
+			<announce type="highway_city,street_1_land,street_2_land,street_3_land,street_4_land" level0="100" level1="400" level2="1000" unit="m"/>
+			<announce type="street_n_lanes,highway_land" level0="300" level1="1000" level2="2000" unit="m"/>
+		</navigation>
+		<xi:include href="$NAVIT_USER_DATADIR/e72/speech.xml"/>
+		<mapset enabled="yes">
+			<xi:include href="$NAVIT_USER_DATADIR/e72/map-*.xml"/>
+		</mapset>
+
+		<layer name="Found items" order="0-">
+			<itemgra item_types="found_item">
+				<circle color="#008080" radius="12" width="2" text_size="10"/>
+			</itemgra>
+		</layer>
+		<xi:include href="$NAVIT_USER_DATADIR/navit_layout_*.xml"/>
+		<xi:include href="$NAVIT_SHAREDIR/navit_layout_*.xml"/>
+		<layout name="Route">
+			<layer name="streets">
+				<itemgra item_types="street_route_occluded" order="0-">
+					<polyline color="#0000a0" width="20"/>
+				</itemgra>
+			</layer>
+		</layout>
+	</navit>
+</config>

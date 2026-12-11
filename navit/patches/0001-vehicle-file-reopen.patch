@@ -1,0 +1,83 @@
+--- a/navit/vehicle/file/vehicle_file.c	2026-12-11 12:50:50.418511089 +0200
++++ b/navit/vehicle/file/vehicle_file.c	2026-12-11 12:51:03.050153994 +0200
+@@ -135,6 +135,8 @@
+     int valid;
+     char *statefile;
+     int process_statefile;
++    struct callback *cb_retry;
++    struct event_timeout *ev_retry;
+ };
+ 
+ /**
+@@ -344,6 +346,28 @@
+ }
+ 
+ /**
++* @brief Open the source and watch it; if it is not there, try again in 5 s
++*
++* A device such as /dev/gps0 of a location service may appear later than Navit, or be made anew when the
++* service restarts: Navit picks it up instead of staying without a position.
++*
++* @param priv Pointer on the private data of the plugin
++*/
++static void vehicle_file_reopen(struct vehicle_priv *priv) {
++    if (priv->ev_retry) {
++        event_remove_timeout(priv->ev_retry);
++        priv->ev_retry = NULL;
++    }
++    if (vehicle_file_open(priv)) {
++        vehicle_file_enable_watch(priv);
++        return;
++    }
++    if (priv->fd >= 0 || priv->file)
++        vehicle_file_close(priv);
++    priv->ev_retry = event_add_timeout(5000, 0, priv->cb_retry);
++}
++
++/**
+ * @brief Enable watch timer to get GPS data
+ *
+ * @param priv Pointer on the private data of the plugin
+@@ -683,8 +707,7 @@
+         switch (priv->on_eof) {
+         case 0:
+             vehicle_file_close(priv);
+-            vehicle_file_open(priv);
+-            vehicle_file_enable_watch(priv);
++            vehicle_file_reopen(priv);
+             break;
+         case 1:
+             vehicle_file_disable_watch(priv);
+@@ -791,6 +814,9 @@
+         }
+     }
+     vehicle_file_close(priv);
++    if (priv->ev_retry)
++        event_remove_timeout(priv->ev_retry);
++    callback_destroy(priv->cb_retry);
+     callback_destroy(priv->cb);
+     callback_destroy(priv->cbt);
+     if (priv->statefile)
+@@ -1014,6 +1040,7 @@
+     ret->cb=callback_new_1(callback_cast(vehicle_file_io), ret);
+     ret->cbt=callback_new_1(callback_cast(vehicle_file_enable_watch_timer), ret);
+     ret->cb_fix_timeout=callback_new_1(callback_cast(vehicle_file_fix_timeout_cb), ret);
++    ret->cb_retry=callback_new_1(callback_cast(vehicle_file_reopen), ret);
+     if (ret->statefile && file_exists(ret->statefile)) {
+         ret->process_statefile=1;
+         event_add_timeout(1000, 0, ret->cb);
+@@ -1028,10 +1055,10 @@
+ 
+     dbg(lvl_debug, "vehicle_file_new_file:open");
+     if (!vehicle_file_open(ret)) {
+-        dbg(lvl_error, "Failed to open '%s'", ret->source);
+-    }
+-
+-    vehicle_file_enable_watch(ret);
++        dbg(lvl_error, "Failed to open '%s', trying again every 5 s", ret->source);
++        vehicle_file_reopen(ret);
++    } else
++        vehicle_file_enable_watch(ret);
+     // vehicle_file_destroy(ret);
+     // return NULL;
+     dbg(lvl_debug, "leave");

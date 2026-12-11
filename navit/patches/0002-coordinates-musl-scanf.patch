@@ -1,0 +1,67 @@
+diff -ru a/navit/coord.c b/navit/coord.c
+--- a/navit/coord.c	2026-12-11 13:29:31.071777605 +0200
++++ b/navit/coord.c	2026-12-11 13:29:31.096101762 +0200
+@@ -196,7 +196,31 @@
+         double lng, lat;
+         char ns, ew;
+         dbg(lvl_debug,"str='%s'", str);
+-        args=sscanf(str, "%lf %c %lf %c%n", &lat, &ns, &lng, &ew, &ret);
++        /* as sscanf(str, "%lf %c %lf %c%n"), which with musl fails on "01131.000E": the E looks like an exponent */
++        {
++            const char *p=str;
++            char *e;
++            args=0;
++            lat=g_ascii_strtod(p, &e);
++            if (e != p) {
++                args++;
++                for (p=e; *p == ' '; p++);
++                if (*p) {
++                    ns=*p++;
++                    args++;
++                    lng=g_ascii_strtod(p, &e);
++                    if (e != p) {
++                        args++;
++                        for (p=e; *p == ' '; p++);
++                        if (*p) {
++                            ew=*p++;
++                            args++;
++                            ret=p-str;
++                        }
++                    }
++                }
++            }
++        }
+         dbg(lvl_debug,"args=%d", args);
+         dbg(lvl_debug,"lat=%f %c lon=%f %c", lat, ns, lng, ew);
+         if (args < 4)
+diff -ru a/navit/gui/internal/gui_internal.c b/navit/gui/internal/gui_internal.c
+--- a/navit/gui/internal/gui_internal.c	2026-12-11 13:29:31.078102912 +0200
++++ b/navit/gui/internal/gui_internal.c	2026-12-11 13:29:31.096026349 +0200
+@@ -2361,7 +2361,8 @@
+         minute+=strlen("°");
+     }
+ 
+-    sscanf(degree, "%lf", x);
++    /* not sscanf("%lf"): musl, as C says, takes the E of "9.5E" for an exponent and fails; strtod stops before it */
++    *x=g_ascii_strtod(degree, NULL);
+ 
+     if(strchr(degree, plus) || strchr(degree, minus)) {
+         dbg(lvl_debug,"degree %c/%c found",plus,minus);
+@@ -2369,7 +2370,7 @@
+         if(!minute)
+             return 0;
+         minute = strtok(minute,"'");
+-        sscanf(minute, "%lf", &tmp);
++        tmp=g_ascii_strtod(minute, NULL);
+         *x+=tmp/60;
+         if(strchr(minute, plus) || strchr(minute, minus)) {
+             dbg(lvl_debug,"minute %c/%c found",plus,minus);
+@@ -2377,7 +2378,7 @@
+             second=strtok(NULL,"");
+             if(!second)
+                 return 0;
+-            sscanf(second, "%lf", &tmp);
++            tmp=g_ascii_strtod(second, NULL);
+             *x+=tmp/3600;
+         }
+     }

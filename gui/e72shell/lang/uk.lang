@@ -295,6 +295,8 @@
 "NetSurf web browser" = "Веб-браузер NetSurf"
 "Text browser" = "Текстовий браузер"
 "elinks in the terminal" = "elinks у терміналі"
+"Navigation" = "Навігація"
+"Navit: offline maps and routes by car, bicycle or on foot" = "Navit: офлайн-карти й маршрути авто, велосипедом чи пішки"
 
 # ---- Phone (phone.c), the call screen, the status bar's calls
 "Phone" = "Телефон"
