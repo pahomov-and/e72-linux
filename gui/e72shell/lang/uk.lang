@@ -259,6 +259,7 @@
 "New message (%d unread)" = "Нове повідомлення (непрочитаних: %d)"
 "Messages" = "Повідомлення"
 "Mail" = "Пошта"
+"Mail accounts" = "Поштові скриньки"
 "No messages yet. Menu: new message." = "Повідомлень ще немає. Меню: нове повідомлення."
 "Menu: options   Esc: back" = "Меню: опції   Esc: назад"
 "You:" = "Ви:"

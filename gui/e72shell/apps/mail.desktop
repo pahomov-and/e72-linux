@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Mail
-Comment=e-mail (neomutt; set up on the first start; Ctrl-B: the links of a message in the browser)
+Comment=e-mail (neomutt; an account is asked for the first time; Ctrl-B: the links of a message in the browser; c ? Tab: the accounts)
 Exec=e72-mail
 Icon=mail
 Terminal=true

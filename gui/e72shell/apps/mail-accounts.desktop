@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mail accounts
+Comment=e-mail accounts: open one, add, edit (fix a wrong entry), delete (e72-mail --accounts)
+Exec=e72-mail --accounts
+Icon=mail
+Terminal=true
+X-E72-Cwd=/root

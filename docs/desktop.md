@@ -485,12 +485,20 @@ GPS, online or offline.
 
 ## Mail (done, `utils/e72-mail.c`, `utils/e72-open.c`, 2026-12-11)
 
-The Mail shortcut (`apps/mail.desktop`, after Messages) runs `e72-mail` in a terminal tab: Alpine's **neomutt**
+The Mail shortcut (`apps/mail.desktop`, after Messages; Mail accounts next to it) runs `e72-mail` in a terminal tab: Alpine's **neomutt**
 (IMAP and SMTP over TLS) with the E72's defaults.
 
-- **Set up once:** without `~/.config/neomutt/neomuttrc`, `e72-mail` asks for the address, the IMAP and SMTP
-  servers (guessed: `imap.<domain>`, `smtp.<domain>`; TLS ports 993 and 465), the login and the password (not
-  echoed; many providers want an app password) and writes that file (0600). `e72-mail --setup` asks again.
+- **Accounts** (one or more, up to nine): the first start asks for one; the **Mail accounts** shortcut
+  (`e72-mail --accounts`) lists them: a number opens that account, `a` adds one, `e<n>` edits one (a wrong entry:
+  Enter keeps each old value, the password too), `d<n>` deletes one. Each account asks for the address, the
+  IMAP and SMTP servers (guessed: `imap.<domain>`, `smtp.<domain>`; TLS ports 993 and 465), the login and the
+  password (not echoed; many providers want an app password: Gmail's is under Google account -> Security ->
+  App passwords; Gmail's drafts folder and sent mail are handled). They are
+  `~/.config/neomutt/accounts/<n>.rc` (0600). `~/.config/neomutt/neomuttrc` is made from them every time: the
+  first account by default, every account's INBOX in the mailbox list, each account's file hooked to its URL
+  (moving to a mailbox brings its login, sender and SMTP along). In neomutt `c`, then `?` and Tab, lists the
+  accounts' mailboxes. `e72-mail --setup` edits the first account. A file from the first version (one account)
+  becomes account 1.
 - **Defaults** (`/usr/share/e72/neomuttrc`, sourced by the user's file): a short index for the 53-column screen,
   newest first, no sidebar; HTML mail as text through elinks (`/usr/share/e72/mailcap`), the plain part first
   when there is one; nano for writing.
