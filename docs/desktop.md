@@ -196,10 +196,12 @@ X-E72-Font=4x6                   ; terminal font of the tab: 4x6, 5x8, 6x10, 6x1
    `/etc/TZ.e72auto`).
 2. **Then the time source** (2026-12-11, `src/timesrc.c`; Settings -> Date and time -> Time source),
    `/etc/e72-time.conf` `SOURCE=`:
-   - `auto` (the default): NTP whenever there is a network, GPS when GPS is on and has a position; GPS does
-     not change a clock NTP set within the last hour;
+   - `auto` (the default): NTP whenever there is a data network, GPS when GPS is on and has a position, the
+     cell network's time (NITZ) after a registration; each only when no better one (NTP > GPS > network) set
+     the clock within the last hour (`utils/e72-clock.h`);
    - `gps`: GPS only (it needs GPS on, Settings -> GPS);
    - `ntp`: NTP only;
+   - `network`: the cell network's time only;
    - `symbian`: nothing after the boot.
    A clock that is not set at all (before 2025: no time from Symbian) takes any of them.
    - **NTP** (`busybox ntpd -q`, pool.ntp.org): once there is a default route (Wi-Fi or mobile data), then every
@@ -208,8 +210,12 @@ X-E72-Font=4x6                   ; terminal font of the tab: 4x6, 5x8, 6x10, 6x1
      `/run/e72-gps.log`; a difference over 2 s sets the clock. Not by more than a week when the clock is already
      set (a GPS week roll-over). Whether the firmware's time is UTC or GPS time (18 s ahead) is to be checked on
      the first real position: that log line shows it next to an NTP-set clock.
-   - The last set (or confirmation) is `/run/e72-time.last` (`ntp|gps|manual <unix time>`), shown next to the
-     setting ("NTP 10:41").
+   - **Network (NITZ)** (`e72-phoned`): the daemon subscribes to the network server's indications and takes
+     `NET_TIME_IND` (0x27), which the operator sends after a registration (UTC to the second, the zone and DST);
+     logged to `/run/e72-phoned.log` with its difference from the clock (-0.3 s against an NTP-set clock,
+     2026-12-11).
+   - The last set (or confirmation) is `/run/e72-time.last` (`ntp|gps|network|manual <unix time>`), shown next
+     to the setting ("NTP 10:41").
 3. Time zone: `/etc/TZ` (musl understands a POSIX string, e.g. `EET-2EEST,M3.5.0/3,M10.5.0/4`).
 
 ## Wi-Fi manager (done, `src/wifi.c`)
@@ -444,6 +450,21 @@ asks it for positions (ISI resource 0x54).
   closes the session (the receiver goes back into reset) and ends the service. It waits for the modem runtime
   by itself, and a failed or silent session is opened again after 10, 30, then 60 s. When the setting is on,
   the shell starts the service at start-up.
+- **Position from the network** (`utils/e72-cellpos.c`, 2026-12-11): while the GPS has no position (or is off) the
+  screen shows an approximate one in orange, marked "≈" and with its source. The modem firmware does not locate
+  the phone from its cell (its network-assisted modes need the operator's positioning centre), so
+  `e72-cellpos` reads the serving cell (network server, `NET_CELL_INFO_GET_REQ`) and looks it up:
+  1. in a database on the card, `/card/linux/cellpos/cells.bin`, built from OpenCellID's CSV:
+     `e72-cellpos fetch <your OpenCellID token>` downloads the country of the serving cell (the token is not
+     kept), or `e72-cellpos import <file.csv.gz>`; nothing leaves the phone;
+  2. if it is not there and "Online lookup" is on, at BeaconDB (`api.beacondb.net`, the Mozilla Location Service
+     protocol, through `curl`): the cell and the Wi-Fi access points in view (networks named `..._nomap` are left
+     out), never the IP's location; at most once per 5 minutes for the same cell. Tens of metres in a city with
+     Wi-Fi (±63 m on the first try), hundreds of metres to kilometres from a cell alone.
+  The screen runs it when it opens and every minute while shown; the result is `/run/e72-cellpos.state`
+  (0600). Settings -> GPS: "Network location" (with the cells in the database) and "Online lookup (BeaconDB,
+  Wi-Fi)", off by default; `/etc/e72-cellpos.conf` `CELLPOS=`, `ONLINE=`. 3G cells: their layout is not known
+  yet (the lookup needs the phone on 2G).
 - **Battery:** the receiver uses power while GPS is on; keep it off when no program needs it.
 - Without the desktop: `e72-gps` in a terminal (NMEA on stdout, `-p <link>` for a pseudo-terminal, `-k`
   stops sessions left by a killed client).
@@ -483,12 +504,12 @@ The first screen is a list of sections, each with a short summary on the right:
 | Section | Hotkey | Summary | Rows |
 |---|---|---|---|
 | Network | n | Wi-Fi on/off, data on/off or flight mode | Wi-Fi, Wi-Fi networks..., Mobile network, Mobile data, APN |
-| GPS | g | off, or the receiver's state | GPS `< on \| off >` with its state, Report interval `< 1/2/5/10/30 s >`, Position and satellites... |
+| GPS | g | off, or the receiver's state | GPS `< on \| off >` with its state, Report interval `< 1/2/5/10/30 s >`, Position and satellites..., Network location (cells in the database), Online lookup (BeaconDB, Wi-Fi) |
 | Display and lights | d | brightness | Brightness, Dim screen after, Then off after, Keyboard light |
 | Power | p | MHz, battery %, limit | CPU speed, Charge limit, Battery (read-only: %, V, °C, status) |
 | Input | i | trackpad mode | Trackpad (desktop), Trackpad speed |
 | Sound | s | volume | Volume (same steps as the side keys), Sound test... |
-| Date and time | t | time and zone | Time zone, Date and time, Time source `< auto \| GPS \| NTP \| Symbian >` with the last set, Sync time now (NTP) |
+| Date and time | t | time and zone | Time zone, Date and time, Time source `< auto \| NTP \| GPS \| network \| Symbian >` with the last set, Sync time now (NTP) |
 | Language | l | the language name | Interface language `< English \| Українська >` |
 | About | a | — | Kernel, Modem (state from `/run/e72-mobile/state`), Memory, Card, Uptime, Desktop build; sensors (below) |
 

@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* The clock's source (Settings -> Date and time -> Time source). The E72 has no RTC: at boot the clock comes
  * from Symbian (the LinuxE72 loader writes Symbian's clock to the card, the initramfs' e72-boot.sh sets it),
- * always. What corrects it afterwards is the setting, /etc/e72-time.conf SOURCE=auto|gps|ntp|symbian:
- *   auto     NTP whenever there is a network (Wi-Fi or mobile data), GPS when GPS is on and has a position
- *            (the service e72-gps -d), unless NTP set the clock within the last hour
- *   gps      GPS only;  ntp  NTP only;  symbian  nothing (Symbian's clock at boot stays)
+ * always. What corrects it afterwards is the setting, /etc/e72-time.conf SOURCE=auto|ntp|gps|network|symbian
+ * (the rules: utils/e72-clock.h):
+ *   auto     NTP whenever there is a data network (Wi-Fi or mobile data), GPS when GPS is on and has a
+ *            position (the service e72-gps -d), the cell network's time (NITZ, e72-phoned) after a
+ *            registration; each only when no better one (NTP > GPS > network) set the clock within the hour
+ *   ntp, gps, network   that one only;  symbian  nothing (Symbian's clock at boot stays)
  * A clock that is not set at all (before 2025: no time from Symbian) takes any of them.
  * NTP here: busybox ntpd -q against pool.ntp.org once a network is up, then every 6 hours; a failure is
  * tried again after 5 minutes. The last clock set (or confirmed) goes to /run/e72-time.last as
@@ -23,7 +25,7 @@
 #define NTP_EVERY (6 * 3600)
 #define NTP_RETRY 300
 
-static const char * const names[] = {"auto", "gps", "ntp", "symbian"};
+static const char * const names[] = {"auto", "ntp", "gps", "network", "symbian"};
 static int source = TS_AUTO;
 static pid_t ntp_pid;
 static bool ntp_by_user;
@@ -45,7 +47,7 @@ static void load(void) {
 
 int timesrc_get(void) { return source; }
 const char * timesrc_name(int s) {
-	static const char * const shown[] = {"auto", "GPS", "NTP", "Symbian"};
+	static const char * const shown[] = {"auto", "NTP", "GPS", "network", "Symbian"};
 	return s >= 0 && s < TS_N ? shown[s] : "?";
 }
 void timesrc_set(int s) {
@@ -53,7 +55,7 @@ void timesrc_set(int s) {
 	source = s;
 	FILE * f = fopen(TCONF ".tmp", "w");
 	if(!f) { shell_toast(TCONF ": %s", strerror(errno)); return; }
-	fprintf(f, "# written by e72shell Settings, read by e72shell and e72-gps -d: auto | gps | ntp | symbian\nSOURCE=%s\n", names[s]);
+	fprintf(f, "# written by e72shell Settings, read by e72shell, e72-gps -d, e72-phoned: auto | ntp | gps | network | symbian\nSOURCE=%s\n", names[s]);
 	fclose(f);
 	rename(TCONF ".tmp", TCONF);
 	ntp_tried = 0;   /* auto / ntp: try at once if there is a network */
@@ -82,7 +84,7 @@ void timesrc_last(char * b, size_t n) {
 	localtime_r(&tt, &tm);
 	char h[8];
 	strftime(h, sizeof(h), "%H:%M", &tm);
-	snprintf(b, n, "%s %s", !strcmp(s, "ntp") ? "NTP" : !strcmp(s, "gps") ? "GPS" : _("by hand"), h);
+	snprintf(b, n, "%s %s", !strcmp(s, "ntp") ? "NTP" : !strcmp(s, "gps") ? "GPS" : !strcmp(s, "network") ? _("network") : _("by hand"), h);
 }
 
 static bool clock_unset(void) {

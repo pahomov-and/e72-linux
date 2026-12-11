@@ -384,12 +384,24 @@
 "m" = "м"
 "km/h" = "км/год"
 
+# ---- the position from the network (gps.c, e72-cellpos; Settings -> GPS)
+"Network location" = "Місце за мережею"
+"Online lookup (BeaconDB, Wi-Fi)" = "Онлайн-пошук (BeaconDB, Wi-Fi)"
+"no database" = "немає бази"
+"%d cells" = "сот: %d"
+"Online: the serving cell and the Wi-Fi in view go to beacondb.net\n(only when the cell is not in the database)" = "Онлайн: поточна сота й видимі Wi-Fi надсилаються на beacondb.net\n(лише якщо соти немає в базі)"
+"(network, online)" = "(мережа, онлайн)"
+"(cell database)" = "(база сот)"
+"From the cell network (and Wi-Fi). Turn GPS on for a precise position." = "За мобільною мережею (і Wi-Fi). Для точного місця увімкніть GPS."
+
 # ---- the clock's source (timesrc.c; Settings -> Date and time -> Time source)
 "Time source" = "Джерело часу"
 "NTP" = "NTP"
 "Symbian" = "Symbian"
 "by hand" = "вручну"
-"Time: NTP on a network, GPS with a position (NTP first)" = "Час: NTP, коли є мережа, GPS, коли є місце (спершу NTP)"
+"Time: NTP, GPS, the cell network (in that order)" = "Час: NTP, GPS, мобільна мережа (у такому порядку)"
+"Time: from the cell network (NITZ)" = "Час: від мобільної мережі (NITZ)"
+"network" = "мережа"
 "Time: from GPS with a position (GPS on)" = "Час: з GPS, коли є місце (GPS увімкнено)"
 "Time: NTP on a network" = "Час: NTP, коли є мережа"
 "Time: Symbian's clock at boot only" = "Час: лише годинник Symbian під час завантаження"

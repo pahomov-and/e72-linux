@@ -34,6 +34,13 @@
  * Calls: the daemon subscribes to the call server's indications (legacy resource 0x01), keeps
  * /run/e72-phoned.call ("idle" or "<state> <id> in|out <since> <number>") for the shell's call screen,
  * dials, answers, releases (an incoming call not answered yet is rejected as busy).
+ *
+ * The network's time (NITZ): the daemon subscribes to the network server's indications too (resource 0x0a)
+ * and takes NET_TIME_IND (0x27; sub-block NET_TIME_INFO 0x10: year - 2000, month, day, hour, minute,
+ * second, UTC offset in quarter hours, bit 6 = west, DST; 0x64 = unknown, as oFono's isimodem driver reads
+ * it). The network sends it after a registration (measured 2026-12-11: ~15 s after the radio came on). It
+ * sets the clock as source "network" by the rules of e72-clock.h (Settings' time source). The other network
+ * indications (registration, cell, signal) are dropped without a log line: they hold the cell identity.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -54,6 +61,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/phonet.h>
+#include "e72-clock.h"
 
 #ifndef AF_PHONET
 #define AF_PHONET 35
@@ -408,6 +416,7 @@ static int pn_send(uint8_t res, const uint8_t *m, size_t n)
 }
 
 static void handle_isi(const uint8_t *m, ssize_t n, const struct sockaddr_pn *from);
+static void network_time(const uint8_t *m, ssize_t n);
 static void call_ind(const uint8_t *m, ssize_t n);
 static const char *call_dial(const char *number);
 static const char *call_answer(void);
@@ -697,6 +706,10 @@ static void atk_call_control(const uint8_t *m, const struct sockaddr_pn *from)
  * strength 1..100 as the firmware computes it: (s / 200 + 0.75) * 32767 * 8 / 17 (100 = 0x4b4a). The motor is
  * switched off by the main loop after the requested time, at the latest after VIBRA_MAX_MS. */
 #define PN_DSP 0xf3
+#define PN_NETWORK 0x0a
+#define NET_TIME_IND 0x27
+#define NET_TIME_INFO 0x10
+#define NET_INVALID_TIME 0x64
 #define DSP_VIBRA_REQ 0x24
 #define DSP_VIBRA_RESP 0x25
 #define VIBRA_MAX_MS 5000
@@ -773,6 +786,11 @@ static void handle_isi(const uint8_t *m, ssize_t n, const struct sockaddr_pn *fr
 	}
 	if (from->spn_resource == PN_CALL) {
 		call_ind(m, n);
+		return;
+	}
+	if (from->spn_resource == PN_NETWORK) {	/* the others hold the cell identity: no log */
+		if (n >= 4 && m[1] == NET_TIME_IND)
+			network_time(m, n);
 		return;
 	}
 	if (from->spn_resource == PN_SMS && from->spn_dev == 0 && sms_obj < 0)
@@ -1157,9 +1175,34 @@ static void call_address(const uint8_t *sb, size_t len, char *out, size_t sz)
 
 static void call_subscribe(void)
 {
-	uint8_t m[] = {0, PNS_SUBSCRIBED_RESOURCES_IND, 1, PN_CALL};
+	uint8_t m[] = {0, PNS_SUBSCRIBED_RESOURCES_IND, 2, PN_CALL, PN_NETWORK};
 	if (pn_send(PN_COMMGR, m, sizeof(m)) == 0)
-		logf_("subscribed to the call server's indications");
+		logf_("subscribed to the call and network servers' indications");
+}
+
+/* NET_TIME_IND: [2] ?, [3] sub-blocks from [4]: [id][length]...; NET_TIME_INFO: year - 2000, month, day,
+ * hour, minute, second, UTC offset (quarter hours, bit 6 = west), DST */
+static void network_time(const uint8_t *m, ssize_t n)
+{
+	for (ssize_t i = 4; i + 2 <= n && m[i + 1] >= 2; i += m[i + 1]) {
+		const uint8_t *t = m + i + 2;
+		if (m[i] != NET_TIME_INFO || m[i + 1] < 10 || i + 10 > n)
+			continue;
+		if (t[0] == NET_INVALID_TIME || t[1] < 1 || t[1] > 12 || t[2] < 1 || t[2] > 31 || t[3] > 23 || t[4] > 59 || t[5] > 60) {
+			logf_("network time: not given (%02x %02x %02x %02x %02x %02x)", t[0], t[1], t[2], t[3], t[4], t[5]);
+			return;
+		}
+		struct tm tm = {.tm_year = 100 + t[0], .tm_mon = t[1] - 1, .tm_mday = t[2], .tm_hour = t[3], .tm_min = t[4],
+				.tm_sec = t[5]};
+		int q = t[6] == NET_INVALID_TIME ? 0 : t[6] & 0x3f;
+		double off;
+		const char *why;
+		int set = e72_clock_offer("network", (double)timegm(&tm), &off, &why, 0);
+		logf_("network time (NITZ) 20%02u-%02u-%02u %02u:%02u:%02u UTC, zone UTC%c%d:%02d, DST %u: clock %+.1f s off%s%s",
+		      t[0], t[1], t[2], t[3], t[4], t[5], t[6] & 0x40 ? '-' : '+', q / 4, q % 4 * 15, t[7] & 3, off,
+		      set ? ", set" : why ? ", not set: " : "", set ? "" : why ? why : "");
+		return;
+	}
 }
 
 static void call_ind(const uint8_t *m, ssize_t n)

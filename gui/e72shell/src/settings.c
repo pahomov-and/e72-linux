@@ -13,7 +13,8 @@
  * state (/run/e72-gprsd.state) is shown next to the switch.
  *
  * GPS: on/off and the report interval (gps.c: /etc/e72-gps.conf, the service e72-gps -d), its state next
- * to the switch, and the GPS screen. */
+ * to the switch, the GPS screen, and the position from the network (/etc/e72-cellpos.conf: the cell database
+ * on the card, BeaconDB online). */
 #include "shell.h"
 #include <dirent.h>
 #include <errno.h>
@@ -426,10 +427,22 @@ static void c_gint(int d) {
 	gps_set_interval(gint_v[clampi(k + d, 0, NGINT - 1)]);
 }
 static void e_gps(void) { resume = true; shell_show(APP_GPS); }
+static void v_netloc(char * b, size_t n) {
+	int c = gps_netloc_db();
+	char d[32];
+	if(c < 0) snprintf(d, sizeof(d), "%s", _("no database"));
+	else snprintf(d, sizeof(d), _("%d cells"), c);
+	snprintf(b, n, "%s  < %s >", d, gps_netloc_enabled() ? _("on") : _("off"));
+}
+static void c_netloc(int d) { (void)d; gps_netloc_set(!gps_netloc_enabled()); }
+static void v_online(char * b, size_t n) { snprintf(b, n, "< %s >", gps_online_enabled() ? _("on") : _("off")); }
+static void c_online(int d) { (void)d; gps_online_set(!gps_online_enabled()); }
 static const srow_t r_gps[] = {
 	{LV_SYMBOL_GPS, "GPS", v_gps, c_gps, NULL},
 	{LV_SYMBOL_REFRESH, "Report interval", v_gint, c_gint, NULL},
 	{LV_SYMBOL_EYE_OPEN, "Position and satellites...", NULL, NULL, e_gps},
+	{LV_SYMBOL_CALL, "Network location", v_netloc, c_netloc, NULL},
+	{LV_SYMBOL_UPLOAD, "Online lookup (BeaconDB, Wi-Fi)", v_online, c_online, NULL},
 };
 
 /* display and lights: the /etc/e72-lights.conf options */
@@ -547,9 +560,10 @@ static void v_tsrc(char * b, size_t n) {
 static void c_tsrc(int d) {
 	int s = (timesrc_get() + d + TS_N) % TS_N;
 	timesrc_set(s);
-	shell_toast("%s", _(s == TS_AUTO ? "Time: NTP on a network, GPS with a position (NTP first)" :
+	shell_toast("%s", _(s == TS_AUTO ? "Time: NTP, GPS, the cell network (in that order)" :
 	                    s == TS_GPS ? "Time: from GPS with a position (GPS on)" :
-	                    s == TS_NTP ? "Time: NTP on a network" : "Time: Symbian's clock at boot only"));
+	                    s == TS_NTP ? "Time: NTP on a network" :
+	                    s == TS_NETWORK ? "Time: from the cell network (NITZ)" : "Time: Symbian's clock at boot only"));
 }
 static const srow_t r_time[] = {
 	{LV_SYMBOL_GPS, "Time zone", v_zone, NULL, e_zone},

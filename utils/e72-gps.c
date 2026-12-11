@@ -33,7 +33,8 @@
  *   e72-gps [-i seconds] [-t seconds] [-p link] [-m mask] [-v]   NMEA on stdout, or on a pseudo-terminal
  *                                                                 that `link` points to (gpsd -n link)
  *   e72-gps -k                                                    stop sessions 1..16 (one left running
- *                                                                 by a killed client keeps the GPS on)
+ *                                                                 by a killed client keeps the GPS on),
+ *                                                                 except the running service's
  *   e72-gps --parse <hex>                                         test: one 0x92 (from the tid) to NMEA
  *   e72-gps -d [-f]                                               the desktop's service (below); -f: stay
  *                                                                 in the foreground
@@ -51,11 +52,9 @@
  * It waits for the modem runtime (e72rt, ~60 s after boot), and a failed or silent session is opened again
  * after 10, 30, then 60 s. SIGTERM closes the session and ends it.
  *
- * The clock (service only): the first report with a position logs "GPS time - system clock". With
- * /etc/e72-time.conf SOURCE=gps, or SOURCE=auto (the default) unless NTP set the clock within the last hour
- * (/run/e72-time.last "ntp <time>"), a difference over 2 s sets the system clock; never by more than a week
- * when the clock is already set (a GPS week roll-over), always when it is not (before 2025). A clock set or
- * confirmed (at most every 10 min) is recorded in /run/e72-time.last as "gps <unix time>". */
+ * The clock (service only): the first report with a position logs "GPS time - system clock", and GPS sets the
+ * clock by the rules of e72-clock.h (Settings' time source; auto: unless NTP set it within the hour; over 2 s,
+ * not over a week). A set or a confirmation (at most every 10 min) goes to /run/e72-time.last. */
 #define _GNU_SOURCE	/* posix_openpt, ptsname */
 #include <errno.h>
 #include <fcntl.h>
@@ -71,6 +70,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/phonet.h>
+#include "e72-clock.h"
 
 #ifndef AF_PHONET
 #define AF_PHONET 35
@@ -107,8 +107,6 @@ struct report {
 #define NMEA_LINK "/dev/gps0"
 #define MODEM_PID "/run/e72-mobile/e72rt.pid"
 #define MODEM_STATE "/run/e72-mobile/state"
-#define TIME_CONF "/etc/e72-time.conf"
-#define TIME_LAST "/run/e72-time.last"
 
 static int pn = -1, verbose, out = 1;
 static volatile sig_atomic_t quit, reload;
@@ -317,90 +315,19 @@ static void emit(const struct report *r)
 	}
 }
 
-/* ---- the clock from GPS (the service only) ---- */
-static double dabs(double v) { return v < 0 ? -v : v; }
-static int time_source_allows(void)	/* SOURCE=auto|gps (auto: the default) */
-{
-	FILE *f = fopen(TIME_CONF, "r");
-	char l[64], src[16] = "auto";
-	while (f && fgets(l, sizeof(l), f))
-		if (!strncmp(l, "SOURCE=", 7))
-			sscanf(l + 7, "%15s", src);
-	if (f)
-		fclose(f);
-	return !strcmp(src, "gps") ? 2 : !strcmp(src, "auto") ? 1 : 0;
-}
-static time_t last_sync(char *src, size_t n)
-{
-	FILE *f = fopen(TIME_LAST, "r");
-	long t = 0;
-	char s[16] = "";
-	if (f) {
-		if (fscanf(f, "%15s %ld", s, &t) != 2)
-			t = 0;
-		fclose(f);
-	}
-	snprintf(src, n, "%s", s);
-	return (time_t)t;
-}
-static void note_sync(time_t t)
-{
-	FILE *f = fopen(TIME_LAST ".tmp", "w");
-	if (!f)
-		return;
-	fprintf(f, "gps %ld\n", (long)t);
-	if (fclose(f) == 0)
-		rename(TIME_LAST ".tmp", TIME_LAST);
-}
+/* ---- the clock from GPS (the service only; the rules: e72-clock.h) ---- */
 static void gps_clock(const struct report *r)
 {
-	static int logged, far_logged;
-	static time_t confirmed;
+	static int logged;
 	if (!r->have_pos || !r->have_time || r->year < 2025 || r->year > 2099 || r->month < 1 || r->month > 12)
 		return;
 	struct tm tm = {.tm_year = r->year - 1900, .tm_mon = r->month - 1, .tm_mday = r->day, .tm_hour = r->hour,
 			.tm_min = r->minute};
-	double gps = (double)timegm(&tm) + r->second;
-	struct timespec now;
-	clock_gettime(CLOCK_REALTIME, &now);
-	double sys = (double)now.tv_sec + now.tv_nsec / 1e9, off = gps - sys;
-	if (!logged++)
-		note("GPS time - system clock: %+.2f s", off);
-	int allow = time_source_allows();
-	struct tm st;
-	gmtime_r(&now.tv_sec, &st);
-	int unset = st.tm_year + 1900 < 2025;
-	if (!allow && !unset)
-		return;
-	if (dabs(off) <= 2) {
-		if (now.tv_sec - confirmed >= 600) {	/* the clock agrees: recorded as checked by GPS */
-			char src[16];
-			time_t t = last_sync(src, sizeof(src));
-			if (allow == 2 || strcmp(src, "ntp") || now.tv_sec - t > 3600)
-				note_sync(now.tv_sec);
-			confirmed = now.tv_sec;
-		}
-		return;
-	}
-	if (!unset && dabs(off) > 7 * 86400.0) {
-		if (!far_logged++)
-			note("GPS time %+.0f s from the clock: not taken (a GPS week roll-over?)", off);
-		return;
-	}
-	if (allow == 1 && !unset) {
-		char src[16];
-		time_t t = last_sync(src, sizeof(src));
-		if (!strcmp(src, "ntp") && now.tv_sec - t < 3600)
-			return;	/* auto: NTP set it within the hour, NTP is the better one */
-	}
-	struct timespec set = {.tv_sec = (time_t)gps, .tv_nsec = (long)((gps - (double)(time_t)gps) * 1e9)};
-	if (clock_settime(CLOCK_REALTIME, &set)) {
-		note("set the clock: %s", strerror(errno));
-		return;
-	}
-	note("clock set from GPS (it was %+.1f s off)", off);
-	note_sync(set.tv_sec);
-	confirmed = set.tv_sec;
+	double off;
+	const char *why;
+	int set = e72_clock_offer("gps", (double)timegm(&tm) + r->second, &off, &why, 600);
+	if (!logged++ || set)
+		note("GPS time - system clock: %+.2f s%s%s", off, set ? ": clock set" : why ? ": " : "", set ? "" : why ? why : "");
 }
 
 /* ---- the service's state file ---- */
@@ -757,8 +684,18 @@ int main(int argc, char **argv)
 	}
 	if (kill_all) {
 		int stopped = 0;
+		unsigned keep = 0;	/* the running service's own session */
+		FILE *sf = running() ? fopen(STATE_F, "r") : NULL;
+		char l[64];
+		while (sf && fgets(l, sizeof(l), sf))
+			if (sscanf(l, "session %u", &keep) == 1)
+				break;
+		if (sf)
+			fclose(sf);
+		if (keep)
+			note("session %u is the service's (e72-gps -d): kept", keep);
 		for (uint32_t s = 1; s <= 16; s++)
-			if (!stop_session(s, 300)) {
+			if (s != keep && !stop_session(s, 300)) {
 				note("session %u stopped", (unsigned)s);
 				stopped++;
 			}

@@ -26,6 +26,7 @@ scummvm dosbox-staging   # through e72-sdl (sdl/: SDL2 on the framebuffer)
 # and the text browser elinks for the terminal
 libcurl libssl3 libcrypto3 libjpeg-turbo libpng libwebp libexpat zlib freetype sdl12-compat font-dejavu
 elinks
+curl   # HTTPS for e72-cellpos (the online cell / Wi-Fi lookup): the boot busybox 1.31 wget cannot do TLS here
 
 # sound: aplay/speaker-test (ALSA goes through the snd-aloop card and e72-audiod into the modem DSP)
 alsa-utils

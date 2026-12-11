@@ -182,11 +182,11 @@ void phone_poll(void);                   /* the call state without LVGL's timers
 void phone_vibrate(int ms);              /* a short buzz through e72-phoned */
 
 /* ---- the clock's source (timesrc.c): /etc/e72-time.conf, NTP, the last sync ---- */
-enum { TS_AUTO, TS_GPS, TS_NTP, TS_SYMBIAN, TS_N };
+enum { TS_AUTO, TS_NTP, TS_GPS, TS_NETWORK, TS_SYMBIAN, TS_N };
 void timesrc_init(void);
 int timesrc_get(void);
 void timesrc_set(int s);
-const char * timesrc_name(int s);    /* "auto", "GPS", "NTP", "Symbian" */
+const char * timesrc_name(int s);    /* "auto", "NTP", "GPS", "network", "Symbian" */
 void timesrc_last(char * b, size_t n);   /* "NTP 10:21", "" */
 void timesrc_note(const char * src);     /* the clock was just set: "manual", "ntp" */
 void timesrc_ntp(bool by_user);          /* by_user: toasts */
@@ -202,6 +202,11 @@ int gps_interval(void);              /* seconds between reports */
 void gps_set_interval(int s);
 int gps_indicator(void);             /* -1 off, 0 no position yet, 1 position, 2 a problem */
 const char * gps_summary(void);      /* a short state for Settings, "" = off */
+bool gps_netloc_enabled(void);       /* the position from the network (e72-cellpos): /etc/e72-cellpos.conf */
+void gps_netloc_set(bool on);
+bool gps_online_enabled(void);       /* ... with BeaconDB online when the cell database lacks the cell */
+void gps_online_set(bool on);
+int gps_netloc_db(void);             /* cells in the database on the card, -1 = none */
 
 /* ---- full-screen programs (task.c): a call over them, the background, the switcher ---- */
 void task_run(const app_t * a);          /* run it (or bring it back from the background) until it leaves */
