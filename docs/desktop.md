@@ -409,6 +409,29 @@ to be running: 3G boot, `/run/e72-mobile/e72rt.pid` exists, `state` ≠ `stopped
 - Protocol and findings — `docs/audio.md` of the research tree, "Stage 5". The first version of the application (DSP tone
   generator through the audio server, type `04`) produced no sound.
 
+## GPS (done, `src/gps.c`, `utils/e72-gps.c`, 2026-12-11)
+
+Built-in application (`X-E72-Builtin=gps`, shortcut `apps/gps.desktop`, on the home screen after Wi-Fi) and
+the GPS section of Settings. The receiver (TI GPS5350) is driven by the modem firmware under e72rt; Linux only
+asks it for positions (ISI resource 0x54).
+
+- **The screen:** the state in large letters (GPS is off / Searching: N satellites in view / Position: N of M
+  satellites / Waiting for the modem runtime / The receiver did not answer), then latitude, longitude,
+  accuracy, altitude (± vertical error), speed and course, GPS time (UTC), and a bar per satellite: height by
+  signal (C/N0), green = used in the position, blue = only in view. Enter turns GPS on or off; Esc goes back
+  (to Settings when opened from there).
+- **Status bar:** a GPS arrow while GPS is on: dim = no position yet, green = a position, orange = the receiver
+  does not answer.
+- **The service** `e72-gps -d`: the shell writes `/etc/e72-gps.conf` (`GPS=on|off`, `INTERVAL=<s>`) and sends it
+  SIGHUP, or starts it. While on, it keeps a positioning session open, writes `/run/e72-gps.state` on every
+  report (0600: it holds the position) and NMEA to `/dev/gps0` for other programs (`gpsd -n /dev/gps0`). Off
+  closes the session (the receiver goes back into reset) and ends the service. It waits for the modem runtime
+  by itself, and a failed or silent session is opened again after 10, 30, then 60 s. When the setting is on,
+  the shell starts the service at start-up.
+- **Battery:** the receiver uses power while GPS is on; keep it off when no program needs it.
+- Without the desktop: `e72-gps` in a terminal (NMEA on stdout, `-p <link>` for a pseudo-terminal, `-k`
+  stops sessions left by a killed client).
+
 ## Battery charge limit (2026-12-06)
 
 - Settings → **Charge limit** `< off (100 %) | 90 | 85 | 80 | 70 | 60 % >`: charge only up to the limit, so that the lithium cell
@@ -444,6 +467,7 @@ The first screen is a list of sections, each with a short summary on the right:
 | Section | Hotkey | Summary | Rows |
 |---|---|---|---|
 | Network | n | Wi-Fi on/off, data on/off or flight mode | Wi-Fi, Wi-Fi networks..., Mobile network, Mobile data, APN |
+| GPS | g | off, or the receiver's state | GPS `< on \| off >` with its state, Report interval `< 1/2/5/10/30 s >`, Position and satellites... |
 | Display and lights | d | brightness | Brightness, Dim screen after, Then off after, Keyboard light |
 | Power | p | MHz, battery %, limit | CPU speed, Charge limit, Battery (read-only: %, V, °C, status) |
 | Input | i | trackpad mode | Trackpad (desktop), Trackpad speed |
@@ -455,7 +479,7 @@ The first screen is a list of sections, each with a short summary on the right:
 - Enter or → opens a section, Esc (or ← on a row without a value) — back; the first letter of the name —
   jumps straight to the section. `< value >` rows are changed with ←/→ or Enter and **apply immediately**.
 - About does not show IMEI/IMSI or other identifiers.
-- Wi-Fi networks... and Sound test... open their own screens; Esc from there returns to the same Settings section
+- Wi-Fi networks..., Sound test... and Position and satellites... open their own screens; Esc from there returns to the same Settings section
   (`shell_back()` in `src/main.c`), and from the home screen — to the home screen.
 - Rows are `srow_t {icon, label, value(), change(dir), enter()}` tables per section, sections are `ssec_t`.
   A new setting = one row in the table + value/change functions. Config formats did not change.

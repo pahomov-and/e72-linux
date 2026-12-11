@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=GPS
+Comment=position and satellites from the modem firmware's GPS (e72-gps)
+Icon=gps
+X-E72-Builtin=gps
+Exec=true

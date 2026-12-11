@@ -35,7 +35,21 @@
  *   e72-gps -k                                                    stop sessions 1..16 (one left running
  *                                                                 by a killed client keeps the GPS on)
  *   e72-gps --parse <hex>                                         test: one 0x92 (from the tid) to NMEA
- * Status lines on stderr: fix or not, satellites, error estimates; no coordinates. */
+ *   e72-gps -d [-f]                                               the desktop's service (below); -f: stay
+ *                                                                 in the foreground
+ * Status lines on stderr: fix or not, satellites, error estimates; no coordinates.
+ *
+ * Service (-d), for e72shell's GPS screen and Settings:
+ *   /etc/e72-gps.conf   GPS=on|off, INTERVAL=<seconds> (1..60); written by e72shell, re-read on SIGHUP
+ *                       (off: the session is closed and the service exits; a new interval: a new session)
+ *   /run/e72-gps.state  rewritten on every report, 0600 (it holds the position): "state <s>" (no-modem,
+ *                       starting, searching, fix, failed), "interval", "session", "sats <in view> <used>",
+ *                       "time <ISO 8601 UTC>", "lat", "lon", "eph", "alt", "epv", "speed" (m/s), "course",
+ *                       "climb", one "sat <prn> <used> <C/N0> <elevation> <azimuth>" per satellite
+ *   /dev/gps0           NMEA for other programs (gpsd -n /dev/gps0)
+ *   /run/e72-gps.pid, /run/e72-gps.log (status lines)
+ * It waits for the modem runtime (e72rt, ~60 s after boot), and a failed or silent session is opened again
+ * after 10, 30, then 60 s. SIGTERM closes the session and ends it. */
 #define _GNU_SOURCE	/* posix_openpt, ptsname */
 #include <errno.h>
 #include <fcntl.h>
@@ -80,11 +94,21 @@ struct report {
 	struct sat sat[MAX_SATS];
 };
 
+#define CONF "/etc/e72-gps.conf"
+#define STATE_F "/run/e72-gps.state"
+#define PID_F "/run/e72-gps.pid"
+#define LOG_F "/run/e72-gps.log"
+#define NMEA_LINK "/dev/gps0"
+#define MODEM_PID "/run/e72-mobile/e72rt.pid"
+#define MODEM_STATE "/run/e72-mobile/state"
+
 static int pn = -1, verbose, out = 1;
-static volatile sig_atomic_t quit;
+static volatile sig_atomic_t quit, reload;
 static uint32_t session;
+static const char *state_path;	/* the service's state file, NULL = none */
 
 static void on_signal(int s) { (void)s; quit = 1; }
+static void on_hup(int s) { (void)s; reload = 1; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static unsigned be16(const uint8_t *p) { return (unsigned)(p[0] << 8 | p[1]); }
 
@@ -285,6 +309,48 @@ static void emit(const struct report *r)
 	}
 }
 
+/* ---- the service's state file ---- */
+static void write_state(const char *st, const struct report *r, unsigned interval_ds)
+{
+	if (!state_path)
+		return;
+	char tmp[64];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", state_path);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+	if (!f) {
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	fprintf(f, "state %s\ninterval %.1f\nsession %u\n", st, interval_ds / 10.0, (unsigned)session);
+	if (r) {
+		int used = 0;
+		for (int i = 0; i < r->nsat; i++)
+			used += r->sat[i].used;
+		fprintf(f, "sats %d %d\n", r->nsat, used);
+		if (r->have_time)
+			fprintf(f, "time %04d-%02d-%02dT%02d:%02d:%05.2fZ\n", r->year, r->month, r->day, r->hour, r->minute,
+				r->second < 59.995 ? r->second : 59.99);
+		if (r->have_pos) {
+			fprintf(f, "lat %.7f\nlon %.7f\n", r->lat, r->lon);
+			if (r->eph >= 0)
+				fprintf(f, "eph %.1f\n", r->eph);
+			if (r->have_alt)
+				fprintf(f, "alt %.1f\n", r->alt);
+			if (r->epv >= 0)
+				fprintf(f, "epv %.1f\n", r->epv);
+			if (r->have_move)
+				fprintf(f, "speed %.2f\ncourse %.1f\nclimb %.2f\n", r->speed, r->course, r->climb);
+		}
+		for (int i = 0; i < r->nsat; i++)
+			fprintf(f, "sat %d %d %.1f %.1f %.1f\n", r->sat[i].prn, r->sat[i].used, r->sat[i].cn0,
+				r->sat[i].elevation, r->sat[i].azimuth);
+	}
+	if (fclose(f) == 0)
+		rename(tmp, state_path);
+}
+
 /* ---- the session ---- */
 static int pty_link(const char *link)
 {
@@ -326,6 +392,7 @@ static int stop_session(uint32_t sess, int ms)
 static int run(unsigned interval_ds, unsigned seconds, uint32_t content)
 {
 	uint8_t m[2048];
+	write_state("starting", NULL, interval_ds);
 	if (send_req(0, 0, interval_ds, content))
 		return 1;
 	ssize_t n = 0;
@@ -348,7 +415,8 @@ static int run(unsigned interval_ds, unsigned seconds, uint32_t content)
 	note("session %u started, a report every %.1f s", (unsigned)session, interval_ds / 10.0);
 	time_t start = time(NULL), last = start, said = 0;
 	int was_fix = -1, rc = 0;
-	while (!quit && (!seconds || time(NULL) - start < (time_t)seconds)) {
+	write_state("searching", NULL, interval_ds);
+	while (!quit && !reload && (!seconds || time(NULL) - start < (time_t)seconds)) {
 		n = receive(m, sizeof(m), 1000);
 		time_t now = time(NULL);
 		if (n >= 2 && m[1] == GPS_DATA_IND && n >= 12 && be32(m + 4) == session) {
@@ -361,6 +429,7 @@ static int run(unsigned interval_ds, unsigned seconds, uint32_t content)
 				break;
 			}
 			emit(&r);
+			write_state(r.have_pos ? "fix" : "searching", &r, interval_ds);
 			int used = 0;
 			for (int i = 0; i < r.nsat; i++)
 				used += r.sat[i].used;
@@ -385,14 +454,15 @@ static int run(unsigned interval_ds, unsigned seconds, uint32_t content)
 			session = 0;
 			rc = 1;
 			break;
-		} else if (n < 0 && !quit) {
+		} else if (n < 0 && !quit && errno != EINTR) {	/* EINTR: SIGHUP, the loop's test sees it */
 			note("receive: %s", strerror(errno));
 			rc = 1;
 			break;
 		}
-		if (now - last > (time_t)(15 + interval_ds / 10)) {
+		if (now - last > (time_t)(20 + interval_ds / 10)) {	/* the runtime went away, or the session */
 			note("no report for %ld s", (long)(now - last));
-			last = now;
+			rc = 1;
+			break;
 		}
 	}
 	if (session) {
@@ -402,6 +472,134 @@ static int run(unsigned interval_ds, unsigned seconds, uint32_t content)
 			note("session %u stopped", (unsigned)session);
 	}
 	return rc;
+}
+
+/* ---- the service (-d) ---- */
+static int conf_load(unsigned *interval_ds)
+{
+	FILE *f = fopen(CONF, "r");
+	char l[64];
+	int on = 0;
+	*interval_ds = 10;
+	while (f && fgets(l, sizeof(l), f)) {
+		l[strcspn(l, "\r\n")] = 0;
+		if (!strncmp(l, "GPS=", 4))
+			on = !strcmp(l + 4, "on");
+		else if (!strncmp(l, "INTERVAL=", 9)) {
+			int v = atoi(l + 9);
+			*interval_ds = (unsigned)(v < 1 ? 1 : v > 60 ? 60 : v) * 10;
+		}
+	}
+	if (f)
+		fclose(f);
+	return on;
+}
+static int modem_up(void)
+{
+	char st[32] = "";
+	FILE *f = access(MODEM_PID, F_OK) ? NULL : fopen(MODEM_STATE, "r");
+	if (!f)
+		return 0;
+	if (!fgets(st, sizeof(st), f))
+		st[0] = 0;
+	fclose(f);
+	return st[0] && strncmp(st, "stopped", 7);
+}
+static void pause_ms(int ms)	/* until a signal */
+{
+	for (; ms > 0 && !quit && !reload; ms -= 200)
+		poll(NULL, 0, 200);
+}
+static int running(void)	/* a service already runs: its pid */
+{
+	FILE *f = fopen(PID_F, "r");
+	int p = 0;
+	char comm[32] = "", path[48];
+	if (f) {
+		if (fscanf(f, "%d", &p) != 1)
+			p = 0;
+		fclose(f);
+	}
+	if (p <= 0 || p == getpid() || kill(p, 0))
+		return 0;
+	snprintf(path, sizeof(path), "/proc/%d/comm", p);
+	f = fopen(path, "r");
+	if (f) {
+		if (!fgets(comm, sizeof(comm), f))
+			comm[0] = 0;
+		fclose(f);
+	}
+	return strncmp(comm, "e72-gps", 7) ? 0 : p;
+}
+static int service(int foreground)
+{
+	unsigned interval;
+	if (!conf_load(&interval))
+		return 0;	/* GPS=off: nothing to run */
+	if (running()) {
+		note("already running (%s)", PID_F);
+		return 0;
+	}
+	if (!foreground) {
+		pid_t p = fork();
+		if (p < 0)
+			return 1;
+		if (p > 0)
+			return 0;
+		setsid();
+		int fd = open(LOG_F, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		int nul = open("/dev/null", O_RDWR);
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);
+		}
+		if (fd >= 0)
+			dup2(fd, 2);
+	}
+	FILE *pf = fopen(PID_F, "w");
+	if (pf) {
+		fprintf(pf, "%d\n", (int)getpid());
+		fclose(pf);
+	}
+	struct sigaction sa = {.sa_handler = on_signal}, sh = {.sa_handler = on_hup};
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sh, NULL);
+	signal(SIGPIPE, SIG_IGN);
+	nmea_fd = pty_link(NMEA_LINK);
+	out = nmea_fd >= 0;
+	state_path = STATE_F;
+	int wait_s = 0, said_modem = 0;
+	while (!quit) {
+		if (reload) {
+			reload = 0;
+			if (!conf_load(&interval)) {
+				note("switched off");
+				break;
+			}
+		}
+		if (!modem_up()) {
+			if (!said_modem++)
+				note("waiting for the modem runtime");
+			write_state("no-modem", NULL, interval);
+			pause_ms(5000);
+			continue;
+		}
+		said_modem = 0;
+		session = 0;
+		if (run(interval, 0, CONTENT_SATELLITES) == 0) {
+			wait_s = 0;
+			continue;	/* SIGHUP (reload) or SIGTERM */
+		}
+		wait_s = wait_s < 10 ? 10 : wait_s < 30 ? 30 : 60;
+		note("trying again in %d s", wait_s);
+		write_state("failed", NULL, interval);
+		pause_ms(wait_s * 1000);
+	}
+	unlink(STATE_F);
+	unlink(NMEA_LINK);
+	unlink(PID_F);
+	return 0;
 }
 
 static int parse_test(const char *hex)
@@ -435,10 +633,10 @@ int main(int argc, char **argv)
 	unsigned interval = 10, seconds = 0;
 	uint32_t content = CONTENT_SATELLITES;
 	const char *link = NULL;
-	int kill_all = 0;
+	int kill_all = 0, daemon = 0, foreground = 0;
 	if (argc == 3 && !strcmp(argv[1], "--parse"))
 		return parse_test(argv[2]);
-	for (int c; (c = getopt(argc, argv, "i:t:p:m:vk")) != -1;) {
+	for (int c; (c = getopt(argc, argv, "i:t:p:m:vkdf")) != -1;) {
 		switch (c) {
 		case 'i': interval = (unsigned)rnd(atof(optarg) * 10); break;
 		case 't': seconds = (unsigned)atoi(optarg); break;
@@ -446,8 +644,10 @@ int main(int argc, char **argv)
 		case 'm': content = (uint32_t)strtoul(optarg, NULL, 0) & ~2u; break;	/* never the serving cell */
 		case 'v': verbose = 1; break;
 		case 'k': kill_all = 1; break;
+		case 'd': daemon = 1; break;
+		case 'f': foreground = 1; break;
 		default:
-			fprintf(stderr, "usage: e72-gps [-i seconds] [-t seconds] [-p link] [-m mask] [-v] | -k | --parse <hex>\n");
+			fprintf(stderr, "usage: e72-gps [-i seconds] [-t seconds] [-p link] [-m mask] [-v] | -k | -d [-f] | --parse <hex>\n");
 			return 2;
 		}
 	}
@@ -469,6 +669,8 @@ int main(int argc, char **argv)
 		note("%d session(s) stopped", stopped);
 		return 0;
 	}
+	if (daemon)
+		return service(foreground);
 	struct sigaction sa = {.sa_handler = on_signal};	/* no SA_RESTART: poll returns on a signal */
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);

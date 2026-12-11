@@ -88,7 +88,7 @@ or an `Image` with Wi-Fi firmware built in.
 | Camera: photos up to 5 Mpix, video up to VGA (Motion JPEG; 320x240 at 21 fps in good light), autofocus, LED flash, image settings (`e72shell --camera`) | 🔶 works; the camera's kernel modules and the app go to the SD card by hand for now; no front camera yet |
 | Gallery: photos and videos by day, four views, zoom, playback, delete (`e72shell --gallery`) | ✅ |
 | Games: ScummVM, DOSBox, text adventures, BSD games | ✅ without sound |
-| GPS: the modem firmware drives the receiver through e72rt (loads its ROM patch, starts it); `e72-gps` gives NMEA (`e72-gps -p /dev/gps0`, then `gpsd -n /dev/gps0`) | 🔶 the receiver runs; no position fix seen yet (tried only indoors at night) |
+| GPS: the modem firmware drives the receiver through e72rt (loads its ROM patch, starts it); GPS app and Settings section, status bar icon; NMEA for other programs on `/dev/gps0` (`gpsd -n /dev/gps0`) or from `e72-gps` | 🔶 the receiver runs; no position fix seen yet (tried only indoors at night) |
 | Bluetooth, FM radio | ❌ |
 | GSM / 3G mode switch | ❌ only from Symbian |
 

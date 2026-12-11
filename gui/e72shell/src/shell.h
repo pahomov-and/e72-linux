@@ -110,7 +110,7 @@ int term_pollfds(struct pollfd * p, int max);
 void term_io(void);              /* read every pty, render the visible tab */
 
 /* ---- main.c ---- */
-enum { APP_HOME, APP_TERM, APP_WIFI, APP_SETTINGS, APP_SOUND, APP_SMS, APP_PHONE };
+enum { APP_HOME, APP_TERM, APP_WIFI, APP_SETTINGS, APP_SOUND, APP_SMS, APP_PHONE, APP_GPS };
 void shell_hint(const char * text);   /* bottom line; NULL hides it */
 
 /* ---- Wi-Fi manager (wifi.c) ---- */
@@ -180,6 +180,17 @@ const char * phone_name(const char * number);   /* the contact's name, NULL */
 bool phone_call_screen(void);            /* the call screen is wanted now (ringing, dialing, talking, ended) */
 void phone_poll(void);                   /* the call state without LVGL's timers (a full-screen program) */
 void phone_vibrate(int ms);              /* a short buzz through e72-phoned */
+
+/* ---- GPS (gps.c): the screen, and the switch through the service e72-gps -d ---- */
+void gps_init(lv_obj_t * parent);    /* starts the service when the setting is on */
+void gps_show(bool on);
+void gps_key(const kev_t * ev);
+bool gps_enabled(void);              /* the setting (/etc/e72-gps.conf) */
+void gps_enable(bool on);
+int gps_interval(void);              /* seconds between reports */
+void gps_set_interval(int s);
+int gps_indicator(void);             /* -1 off, 0 no position yet, 1 position, 2 a problem */
+const char * gps_summary(void);      /* a short state for Settings, "" = off */
 
 /* ---- full-screen programs (task.c): a call over them, the background, the switcher ---- */
 void task_run(const app_t * a);          /* run it (or bring it back from the background) until it leaves */

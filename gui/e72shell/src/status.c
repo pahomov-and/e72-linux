@@ -7,7 +7,9 @@
  * Unread messages: /run/e72-phoned.state ("unread <n>", utils/e72-phoned.c), read every second; a rise
  * shows a toast, wakes the screen and buzzes (not in a call).
  * Calls (phone.c): a green handset during a call, an orange one with the count of missed calls not seen
- * yet (a rise shows a toast). */
+ * yet (a rise shows a toast).
+ * GPS (gps.c) while it is on: dim = no position yet, green = a position, orange = the receiver does not
+ * answer. */
 #include "shell.h"
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -19,7 +21,7 @@
 #include <unistd.h>
 
 static lv_obj_t * title, * clock_l, * bat_l, * wifi_box, * wifi_arcs[3], * wifi_dot, * wifi_x;
-static lv_obj_t * cell_box, * cell_bars[4], * cell_l, * sms_l, * layout_l, * call_l;
+static lv_obj_t * cell_box, * cell_bars[4], * cell_l, * sms_l, * layout_l, * call_l, * gps_l;
 static int sms_seen = -1, missed_seen = -1;
 static bool call_shown;
 int cell_poll(int * signal, int * gen);
@@ -71,6 +73,9 @@ static void sim_lost_ask(void) {
 static void update_slow(lv_timer_t * t) {
 	(void)t;
 	/* battery: every second (update_battery), so a plugged cable shows at once */
+	int gi = gps_indicator();
+	lv_obj_set_hidden(gps_l, gi < 0);
+	if(gi >= 0) lv_obj_set_style_text_color(gps_l, gi == 1 ? C_OK : gi == 2 ? C_WARN : C_DIM, 0);
 	/* cellular (only while the modem runtime exists): 4 bars by signal %, 2G/3G or x */
 	int sig = 0, gen = 0, c = cell_poll(&sig, &gen);
 	sim_lost_ask();
@@ -199,6 +204,10 @@ void status_create(lv_obj_t * parent) {
 	lv_obj_set_style_text_color(sms_l, C_ACCENT, 0);
 	lv_label_set_text(sms_l, "");
 	lv_obj_set_hidden(sms_l, true);
+
+	gps_l = lv_label_create(bar);
+	lv_label_set_text(gps_l, LV_SYMBOL_GPS);
+	lv_obj_set_hidden(gps_l, true);
 
 	/* mobile network: rising bars + generation */
 	cell_box = lv_obj_create(bar);

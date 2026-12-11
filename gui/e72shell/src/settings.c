@@ -10,7 +10,10 @@
  *
  * Mobile data: on/off and the APN go to /etc/e72-mobile.conf; the daemon /usr/bin/e72-gprsd
  * (utils/e72-gprsd.c) re-reads it on SIGHUP and connects by itself once the modem is registered. Its
- * state (/run/e72-gprsd.state) is shown next to the switch. */
+ * state (/run/e72-gprsd.state) is shown next to the switch.
+ *
+ * GPS: on/off and the report interval (gps.c: /etc/e72-gps.conf, the service e72-gps -d), its state next
+ * to the switch, and the GPS screen. */
 #include "shell.h"
 #include <dirent.h>
 #include <errno.h>
@@ -429,6 +432,27 @@ static const srow_t r_net[] = {
 	{LV_SYMBOL_EDIT, "APN", v_apn, NULL, e_apn},
 };
 
+/* GPS (gps.c): the service e72-gps -d */
+static void v_gps(char * b, size_t n) {
+	const char * st = gps_summary();
+	snprintf(b, n, "%s%s< %s >", st, st[0] ? "  " : "", gps_enabled() ? _("on") : _("off"));
+}
+static void c_gps(int d) { (void)d; gps_enable(!gps_enabled()); }
+static const int gint_v[] = {1, 2, 5, 10, 30};
+#define NGINT ((int)(sizeof(gint_v) / sizeof(gint_v[0])))
+static void v_gint(char * b, size_t n) { snprintf(b, n, _("< %d s >"), gps_interval()); }
+static void c_gint(int d) {
+	int k = 0;
+	for(int i = 0; i < NGINT; i++) if(gint_v[i] <= gps_interval()) k = i;
+	gps_set_interval(gint_v[clampi(k + d, 0, NGINT - 1)]);
+}
+static void e_gps(void) { resume = true; shell_show(APP_GPS); }
+static const srow_t r_gps[] = {
+	{LV_SYMBOL_GPS, "GPS", v_gps, c_gps, NULL},
+	{LV_SYMBOL_REFRESH, "Report interval", v_gint, c_gint, NULL},
+	{LV_SYMBOL_EYE_OPEN, "Position and satellites...", NULL, NULL, e_gps},
+};
+
 /* display and lights: the /etc/e72-lights.conf options */
 static void v_opt(int i, char * b, size_t n) { opt_text(&opts[i], b, n); }
 static void c_opt(int i, int d) { opt_t * o = &opts[i]; o->cur = (o->cur + (d > 0 ? 1 : o->nvals - 1)) % o->nvals; lights_apply(); }
@@ -708,6 +732,10 @@ static const srow_t r_lang[] = {
 static void s_net(char * b, size_t n) {
 	snprintf(b, n, "Wi-Fi %s  %s%s", wifi_powered() ? _("on") : _("off"), !radio_on ? _("flight mode") : data_on ? _("data on") : _("data off"), "");
 }
+static void s_gps(char * b, size_t n) {
+	const char * st = gps_summary();
+	snprintf(b, n, "%s", !gps_enabled() ? _("off") : st[0] ? st : _("on"));
+}
 static void s_disp(char * b, size_t n) { snprintf(b, n, "%s ", _("brightness")); opt_text(&opts[0], b + strlen(b), n - strlen(b)); }
 static void s_input(char * b, size_t n) { if(ofn_present()) snprintf(b, n, "%s %s", _("trackpad"), _(ofn_v[ofn_mode()])); else b[0] = 0; }
 static void s_power(char * b, size_t n) {
@@ -732,9 +760,10 @@ typedef struct { const char * icon, * name; uint32_t hotkey; const srow_t * rows
 #define ROWS(a) a, (int)(sizeof(a) / sizeof(a[0]))
 static const ssec_t secs[] = {
 	{LV_SYMBOL_WIFI, "Network", 'n', ROWS(r_net), s_net},
+	{LV_SYMBOL_GPS, "GPS", 'g', ROWS(r_gps), s_gps},
 	{LV_SYMBOL_IMAGE, "Display and lights", 'd', ROWS(r_disp), s_disp},
 	{LV_SYMBOL_CHARGE, "Power", 'p', ROWS(r_power), s_power},
-	{LV_SYMBOL_GPS, "Input", 'i', ROWS(r_input), s_input},
+	{LV_SYMBOL_EDIT, "Input", 'i', ROWS(r_input), s_input},
 	{LV_SYMBOL_AUDIO, "Sound", 's', ROWS(r_sound), s_sound},
 	{LV_SYMBOL_BELL, "Date and time", 't', ROWS(r_time), s_time},
 	{LV_SYMBOL_KEYBOARD, "Language", 'l', ROWS(r_lang), s_lang},
@@ -856,7 +885,7 @@ void settings_key(const kev_t * ev) {
 		case LV_KEY_ENTER: if(R->enter) R->enter(); else if(R->change) R->change(1); break;
 		default: return;
 		}
-		if(!visible) return;   /* the row opened another screen (Wi-Fi, Sound test) */
+		if(!visible) return;   /* the row opened another screen (Wi-Fi, Sound test, GPS) */
 	} else if(mode == S_ZONE) {
 		switch(ev->code) {
 		case LV_KEY_UP: if(zsel > 0) zsel--; break;

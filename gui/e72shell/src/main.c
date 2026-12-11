@@ -60,11 +60,11 @@ void shell_toast(const char * fmt, ...) {
 
 static int app = APP_HOME, back_to = APP_HOME;
 
-/* Esc from Wi-Fi or Sound test: back to Settings when it was opened from there, else home */
+/* Esc from Wi-Fi, Sound test or GPS: back to Settings when it was opened from there, else home */
 void shell_back(void) { shell_show(back_to); }
 
 void shell_show(int which) {
-	back_to = (app == APP_SETTINGS && (which == APP_WIFI || which == APP_SOUND)) ? APP_SETTINGS : APP_HOME;
+	back_to = (app == APP_SETTINGS && (which == APP_WIFI || which == APP_SOUND || which == APP_GPS)) ? APP_SETTINGS : APP_HOME;
 	app = which;
 	if(which != APP_TERM) { ofn_set_active(-1); cpu_set_active(-1); }   /* the shell's screens: the desktop's modes */
 	term_show(which == APP_TERM);
@@ -73,6 +73,7 @@ void shell_show(int which) {
 	sound_show(which == APP_SOUND);
 	sms_show(which == APP_SMS);
 	phone_show(which == APP_PHONE);
+	gps_show(which == APP_GPS);
 	home_show(which == APP_HOME);
 }
 
@@ -83,6 +84,7 @@ void shell_launch(const app_t * a) {
 	if(!strcmp(a->builtin, "sound")) { shell_show(APP_SOUND); return; }
 	if(!strcmp(a->builtin, "sms")) { shell_show(APP_SMS); return; }
 	if(!strcmp(a->builtin, "phone")) { shell_show(APP_PHONE); return; }
+	if(!strcmp(a->builtin, "gps")) { shell_show(APP_GPS); return; }
 	if(a->builtin[0]) { shell_toast("%s: unknown built-in", a->name); return; }
 	if(a->terminal) {
 		if(term_new(a->name, a->exec, a->cwd, a->trackpad, a->font, a->cpu) && !strcmp(a->folder, "Games")) term_mark_game();
@@ -122,6 +124,7 @@ static void dispatch(const kev_t * ev) {
 	else if(app == APP_SOUND) sound_key(ev);
 	else if(app == APP_SMS) sms_key(ev);
 	else if(app == APP_PHONE) phone_key(ev);
+	else if(app == APP_GPS) gps_key(ev);
 	else if(app == APP_WIFI) { if(ev->code == K_CLOSE) shell_show(APP_HOME); else wifi_key(ev); }
 	else home_key(ev);
 }
@@ -196,6 +199,7 @@ int main(int argc, char ** argv) {
 	sound_init(g_body);
 	sms_init(g_body);
 	phone_init(g_body);
+	gps_init(g_body);
 	ofn_init(scr);
 	shell_show(APP_HOME);
 	lv_obj_move_foreground(toast);
