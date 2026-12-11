@@ -7,8 +7,11 @@
  * character, e.g. Fn+R -> "1", ':' -> Shift+';'. Shift/Ctrl/Menu(Alt) go to
  * the app as real keys (games hold them) and, tapped alone, are one-shot for
  * the next key like in e72shell. The navi centre (matrix scan 60) is the
- * mouse button when the navi mouse exists (e72shell sends BTN_LEFT), else
- * Enter; the keyboard's own Enter is scan 42. */
+ * mouse button when the navi mouse exists (e72shell sends BTN_LEFT) and the
+ * trackpad is in pointer mode, else Enter; the keyboard's own Enter is scan 42.
+ * e72shell gives the mode (X-E72-Trackpad) as E72_TRACKPAD: in arrows mode the
+ * slides come as arrow keys on the navi device, off: no slides, the centre is
+ * still Enter. */
 #include "../../SDL_internal.h"
 
 #ifdef SDL_VIDEO_DRIVER_OFFSCREEN
@@ -30,6 +33,7 @@ enum { M_SHIFT = 1, M_FN = 2, M_CTRL = 4, M_ALT = 8, M_SYM = 16 };
 #define NAVI_SCAN 60   /* row 7 col 4 (e72.dts keymap, row_shift 3) */
 
 static int kb = -1, ms = -1;
+static int pointer;  /* the navi centre clicks: E72_TRACKPAD=pointer (or no E72_TRACKPAD: a program not started by e72shell) */
 static Uint32 last_scan_time;
 static int held, sticky, mod_alone_key, last_msc;
 static int rdx, rdy;
@@ -120,6 +124,7 @@ void OFFSCREEN_InitInput(void)
     mouse->WarpMouse = e72_warp;
     kb = open_by_name("keyboard");
     ms = open_by_name("optical navi");
+    pointer = !SDL_getenv("E72_TRACKPAD") || !SDL_strcmp(SDL_getenv("E72_TRACKPAD"), "pointer");
     held = sticky = 0;
     late_n = 0;
     SDL_memset(down_map, 0, sizeof(down_map));
@@ -220,7 +225,7 @@ static void keypad_event(const struct input_event *ev)
     case KEY_END: sc = SDL_SCANCODE_DELETE; break;            /* red key (held: e72shell closes) */
     case KEY_BACKSPACE: sc = (mods & M_FN) ? SDL_SCANCODE_DELETE : SDL_SCANCODE_BACKSPACE; break;
     case KEY_ENTER:
-        if (last_msc == NAVI_SCAN && ms >= 0) return;          /* the navi centre = mouse button */
+        if (last_msc == NAVI_SCAN && ms >= 0 && pointer) return;   /* the navi centre = mouse button */
         sc = SDL_SCANCODE_RETURN; break;
     case KEY_UP: sc = (mods & M_FN) ? SDL_SCANCODE_PAGEUP : SDL_SCANCODE_UP; break;
     case KEY_DOWN: sc = (mods & M_FN) ? SDL_SCANCODE_PAGEDOWN : SDL_SCANCODE_DOWN; break;
@@ -266,6 +271,8 @@ static void mouse_event(const struct input_event *ev)
 {
     if (ev->type == EV_REL && ev->code == REL_X) rdx += ev->value;
     else if (ev->type == EV_REL && ev->code == REL_Y) rdy += ev->value;
+    else if (ev->type == EV_KEY && (ev->code == KEY_UP || ev->code == KEY_DOWN || ev->code == KEY_LEFT || ev->code == KEY_RIGHT))
+        keypad_event(ev);   /* arrows mode: a slide is an arrow key (with Fn held or one-shot: PgUp/PgDn...) */
     else if (ev->type == EV_KEY && ev->code == BTN_LEFT && e72fb.window)
         SDL_SendMouseButton(e72fb.window, 0, ev->value ? SDL_PRESSED : SDL_RELEASED, SDL_BUTTON_LEFT);
     else if (ev->type == EV_SYN && (rdx || rdy) && e72fb.window) {

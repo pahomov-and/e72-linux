@@ -1,0 +1,16 @@
+--- a/navit/util.c	2026-12-11 16:45:17.044255350 +0200
++++ b/navit/util.c	2026-12-11 16:45:17.159893492 +0200
+@@ -26,6 +26,13 @@
+ #include <string.h>
+ #include <stdio.h>
+ 
++/* e72-linux: musl defines _XOPEN_SOURCE (700) by default but not _POSIX_C_SOURCE, which glibc does and this file
++ * tests: without it a speech command ran through a blocking system() with a command line quoted for Windows
++ * (Navit stood still while espeak-ng spoke, and espeak-ng failed: "Out of memory") */
++#if !defined(_POSIX_C_SOURCE) && defined(_XOPEN_SOURCE)
++#define _POSIX_C_SOURCE 200809L
++#endif
++
+ #ifdef _POSIX_C_SOURCE
+ #include <unistd.h>
+ #include <sys/types.h>

@@ -78,6 +78,7 @@ static void load_file(const char * dir, const char * fname) {
 		else if(!strcmp(k, "X-E72-Trackpad"))
 			a.trackpad = !strcmp(v, "pointer") ? OFN_POINTER : !strcmp(v, "arrows") ? OFN_ARROWS : !strcmp(v, "desktop") ? -1 : OFN_OFF;
 		else if(!strcmp(k, "X-E72-CPU")) a.cpu = cpu_mode_parse(v);   /* keep|auto|low|mid|high */
+		else if(!strcmp(k, "X-E72-Screen")) a.screen_on = !strcmp(v, "on");
 		else if(!strcmp(k, "X-E72-Cwd") || !strcmp(k, "Path")) cpy(a.cwd, sizeof(a.cwd), v);
 		else if((!strcmp(k, "Hidden") || !strcmp(k, "NoDisplay")) && !strcasecmp(v, "true")) hidden = true;
 	}

@@ -2,7 +2,7 @@
 <!--
 	Navit on the Nokia E72 (installed as /usr/share/navit/navit.xml; a ~/.navit/navit.xml of your own is read
 	instead). Started by e72-navit, which writes the parts that change into ~/.navit/e72/ first:
-	  map-*.xml    one per map: every *.bin in /card/maps and /var/lib/navit/maps (navit/maps.sh makes them)
+	  map-*.xml    one per map: every *.bin in /data/maps, /card/maps and /var/lib/navit/maps (navit/maps.sh)
 	  speech.xml   espeak-ng in the desktop's language
 	Screen: SDL 1.2 (sdl12-compat on the e72fb SDL2, e72-sdl), 320x240. Keys: the arrows move the map or the
 	highlight in a menu, Enter (or a click with the trackpad pointer) opens the menu, Esc goes back, Fn+Up/Down
@@ -20,8 +20,10 @@
 	<debug name="segv" level="0"/>
 	<debug name="timestamps" level="0"/>
 	<!-- center: the first start only (then ~/.navit/center.txt); the position takes over once there is one -->
+	<!-- autozoom_min: standing or walking the map shows a few blocks (Navit's 7 drew a street 100 px wide on the
+	     320 px screen); driving, the speed zooms it out -->
 	<navit center="30.5234 50.4501" zoom="32" tracking="1" orientation="-1" recent_dest="50" drag_bitmap="0"
-		default_layout="Car" autozoom_active="1" imperial="0">
+		default_layout="Car" autozoom_active="1" autozoom_min="24" imperial="0">
 		<graphics type="sdl" w="320" h="240" bpp="32" flags="1" frame="0"/>
 		<!-- no on-screen keyboard: the E72 has its own (Shift+Space: Ukrainian / Latin, patches/0003) -->
 		<gui type="internal" enabled="yes" keyboard="0"><![CDATA[
@@ -118,21 +120,20 @@ Waypoint</text></img>
 			</html>
 		]]></gui>
 
-		<!-- On the map, for 320x240: the next turn and the distance to it, the street, what is left and the
-		     arrival time (while a route is set), the speed, zoom buttons for the pointer -->
-		<osd enabled="yes" type="navigation_next_turn" x="0" y="0" w="44" h="44" background_color="#00000099"
+		<!-- On the map, for 320x240 (no zoom buttons: no pointer, Fn+Up/Down zoom). While a route is set: the street
+		     of the next turn across the top; under it on the left the turn and the distance to it; at the bottom
+		     what is left and the arrival time. The speed always. -->
+		<osd enabled="yes" type="text" label="${navigation.item[1].street_name}" x="0" y="0" w="320" h="22"
+			font_size="200" align="4" background_color="#000000b0" enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="navigation_next_turn" x="0" y="22" w="56" h="56" icon_w="48" icon_h="48"
+			background_color="#000000b0" enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="text" label="${navigation.item[1].length[named]}" x="0" y="78" w="56" h="20"
+			font_size="190" background_color="#000000b0" enable_expression="navigation.nav_status&gt;=3"/>
+		<osd enabled="yes" type="text" label="${navigation.item.destination_length[named]}   ${navigation.item.destination_time[arrival]}"
+			x="0" y="-22" w="220" h="22" font_size="200" align="4" background_color="#000000b0"
 			enable_expression="navigation.nav_status&gt;=3"/>
-		<osd enabled="yes" type="text" label="${navigation.item[1].length[named]}" x="0" y="44" w="44" h="16"
-			font_size="160" background_color="#00000099" enable_expression="navigation.nav_status&gt;=3"/>
-		<osd enabled="yes" type="text" label="${navigation.item[1].street_name}" x="44" y="0" w="276" h="18"
-			font_size="180" align="4" background_color="#00000099" enable_expression="navigation.nav_status&gt;=3"/>
-		<osd enabled="yes" type="text" label="${navigation.item.destination_length[named]}  ${navigation.item.destination_time[arrival]}"
-			x="0" y="-18" w="210" h="18" font_size="180" align="4" background_color="#00000099"
-			enable_expression="navigation.nav_status&gt;=3"/>
-		<osd enabled="yes" type="text" label="${vehicle.position_speed}" x="-80" y="-18" w="80" h="18" font_size="180"
-			align="8" background_color="#00000099"/>
-		<osd enabled="yes" type="button" x="-34" y="60" w="32" h="32" command="zoom_in()" src="zoom_in.png"/>
-		<osd enabled="yes" type="button" x="-34" y="100" w="32" h="32" command="zoom_out()" src="zoom_out.png"/>
+		<osd enabled="yes" type="text" label="${vehicle.position_speed}" x="-100" y="-22" w="100" h="22" font_size="200"
+			align="8" background_color="#000000b0"/>
 		<traffic type="null"/>
 
 		<vehicle name="E72" profilename="car" enabled="yes" active="1" follow="1" source="file:/dev/gps0">

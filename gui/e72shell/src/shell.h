@@ -65,6 +65,7 @@ typedef struct {
 	int font;          /* X-E72-Font (terminal apps): index, -1 = the default */
 	char folder[16];   /* from Categories: "Games" for Game; "" = the top level */
 	int cpu;           /* X-E72-CPU: CPU_* or -1 = the desktop's */
+	bool screen_on;    /* X-E72-Screen=on: the screen does not dim while the program is in front (navigation) */
 } app_t;
 int apps_load(app_t ** out);     /* returns count, sorted (home.conf order, then name) */
 const char * apps_symbol(const char * icon);

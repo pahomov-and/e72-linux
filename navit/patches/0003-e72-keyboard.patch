@@ -1,6 +1,100 @@
 --- a/navit/graphics/sdl/graphics_sdl.c	2026-12-11 13:37:12.029866617 +0200
-+++ b/navit/graphics/sdl/graphics_sdl.c	2026-12-11 13:37:12.046481877 +0200
-@@ -919,6 +919,89 @@
++++ b/navit/graphics/sdl/graphics_sdl.c	2026-12-11 16:10:05.243146781 +0200
+@@ -712,6 +712,81 @@
+ }
+ 
+ 
++#ifndef USE_WEBOS
++/*
++ * e72-linux: the keyboard layout on the screen (patches/0003: Shift+Space). While the Ukrainian layout is on, a
++ * "UA" badge in the flag's colours sits in the top right corner; switching back to Latin shows a grey "EN" for
++ * 1.5 s. The badge is drawn into the screen just before the flip and the pixels under it are put back after it:
++ * it is only in what is shown, Navit's own drawing never sees it.
++ */
++static int e72_layout_uk;
++static struct graphics_priv *e72_gr;        /* the window */
++static struct event_timeout *e72_en_to;     /* "EN" shown until it fires */
++static struct callback *e72_en_cb;
++static const unsigned char e72_letters[4][7] = {    /* U A E N, 5 x 7, bit 4 = left */
++    {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}, {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11},
++    {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f}, {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
++};
++
++static void e72_flip(struct graphics_priv *gr) {
++    SDL_Surface *s = gr->screen, *save = NULL;
++    SDL_Rect r, z;
++    int uk = e72_layout_uk, en = !uk && e72_en_to, i, row, col;
++    if ((uk || en) && s->w > 40 && s->h > 30) {
++        r.x = s->w - 30;
++        r.y = 2;
++        r.w = 28;
++        r.h = 18;
++        save = SDL_CreateRGBSurface(SDL_SWSURFACE, r.w, r.h, s->format->BitsPerPixel, s->format->Rmask,
++                                    s->format->Gmask, s->format->Bmask, s->format->Amask);
++    }
++    if (save) {
++        Uint32 bg = uk ? SDL_MapRGB(s->format, 0x00, 0x57, 0xb7) : SDL_MapRGB(s->format, 0x50, 0x50, 0x50);
++        Uint32 fg = uk ? SDL_MapRGB(s->format, 0xff, 0xd7, 0x00) : SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
++        z = r;
++        SDL_BlitSurface(s, &z, save, NULL);
++        z = r;
++        SDL_FillRect(s, &z, bg);
++        for (i = 0; i < 2; i++) {
++            const unsigned char *l = e72_letters[(uk ? 0 : 2) + i];
++            for (row = 0; row < 7; row++)
++                for (col = 0; col < 5; col++)
++                    if (l[row] & (0x10 >> col)) {
++                        SDL_Rect p = {r.x + 3 + i * 12 + col * 2, r.y + 2 + row * 2, 2, 2};
++                        SDL_FillRect(s, &p, fg);
++                    }
++        }
++    }
++    SDL_Flip(s);
++    if (save) {
++        z = r;
++        SDL_BlitSurface(save, NULL, s, &z);
++        SDL_FreeSurface(save);
++    }
++}
++
++static void e72_en_off(void) {
++    e72_en_to = NULL;
++    if (e72_gr)
++        e72_flip(e72_gr);
++}
++
++/* after Shift+Space: show the new layout now */
++static void e72_layout_shown(void) {
++    if (e72_en_to) {
++        event_remove_timeout(e72_en_to);
++        e72_en_to = NULL;
++    }
++    if (!e72_layout_uk) {
++        if (!e72_en_cb)
++            e72_en_cb = callback_new_0(callback_cast(e72_en_off));
++        e72_en_to = event_add_timeout(1500, 0, e72_en_cb);
++    }
++    if (e72_gr)
++        e72_flip(e72_gr);
++}
++#endif
++
+ static void draw_mode(struct graphics_priv *gr, enum draw_mode_num mode) {
+     struct graphics_priv *ov;
+     SDL_Rect rect;
+@@ -738,7 +813,11 @@
+                 }
+             }
+ 
++#ifndef USE_WEBOS
++            e72_flip(gr);
++#else
+             SDL_Flip(gr->screen);
++#endif
+         }
+ 
+         gr->draw_mode = mode;
+@@ -919,6 +998,89 @@
      return ov;
  }
  
@@ -10,9 +104,8 @@
 + * desktop, e72shell, and of NetSurf there); Shift+Space switches between the Latin and the Ukrainian layout. The
 + * menu key (Alt) with a letter gives the letter's related character (s -> yi, u -> ghe with upturn, e -> e acute,
 + * ...). The key without a Latin letter (F7) is be. Any other character comes as the UTF-8 of its Unicode value,
-+ * not only ASCII: street and town names are searched as typed.
++ * not only ASCII: street and town names are searched as typed. The layout is shown by a badge (e72_flip).
 + */
-+static int e72_layout_uk;
 +
 +static const struct {
 +    int sym;
@@ -65,6 +158,7 @@
 +    }
 +    if (k->sym == SDLK_SPACE && shift) {
 +        e72_layout_uk = !e72_layout_uk;
++        e72_layout_shown();
 +        return;
 +    }
 +    for (i = 0; i < sizeof(e72_keys) / sizeof(e72_keys[0]); i++) {
@@ -90,7 +184,7 @@
  static gboolean graphics_sdl_idle(void *data) {
      struct graphics_priv *gr = (struct graphics_priv *)data;
      struct point p;
-@@ -1136,8 +1219,7 @@
+@@ -1136,8 +1298,7 @@
                      dbg(lvl_error,"Unknown key sym: %x", ev.key.keysym.sym);
                  }
  #else
@@ -100,3 +194,13 @@
  #endif
                  break;
              }
+@@ -1428,6 +1589,9 @@
+     this->overlay_enable = 1;
+ 
+     this->aa = 1;
++#ifndef USE_WEBOS
++    e72_gr = this;
++#endif
+     if((attr=attr_search(attrs, attr_antialias)))
+         this->aa = attr->u.num;
+ 

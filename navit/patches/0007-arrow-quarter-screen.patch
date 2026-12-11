@@ -1,0 +1,32 @@
+--- a/navit/gui/internal/gui_internal.c	2026-12-11 17:33:41.801300755 +0200
++++ b/navit/gui/internal/gui_internal.c	2026-12-11 17:33:41.821637486 +0200
+@@ -2778,24 +2778,25 @@
+     struct point p;
+     if (!this->root.children) {
+         transform_get_size(navit_get_trans(this->nav), &w, &h);
++        /* e72-linux: an arrow moves the map by a quarter of the screen (it was half: on 320x240 the map jumped) */
+         switch (*key) {
+         case NAVIT_KEY_UP:
+             p.x=w/2;
+-            p.y=0;
++            p.y=h/4;
+             navit_set_center_screen(this->nav, &p, 1);
+             break;
+         case NAVIT_KEY_DOWN:
+             p.x=w/2;
+-            p.y=h;
++            p.y=h*3/4;
+             navit_set_center_screen(this->nav, &p, 1);
+             break;
+         case NAVIT_KEY_LEFT:
+-            p.x=0;
++            p.x=w/4;
+             p.y=h/2;
+             navit_set_center_screen(this->nav, &p, 1);
+             break;
+         case NAVIT_KEY_RIGHT:
+-            p.x=w;
++            p.x=w*3/4;
+             p.y=h/2;
+             navit_set_center_screen(this->nav, &p, 1);
+             break;

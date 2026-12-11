@@ -1,0 +1,62 @@
+--- a/navit/navit.c	2026-12-11 14:33:04.758100723 +0200
++++ b/navit/navit.c	2026-12-11 14:33:04.773008279 +0200
+@@ -107,6 +107,9 @@
+     struct vehicle *vehicle;
+     struct attr callback;
+     int animate_cursor;
++    struct point e72_pnt;   /*!< e72-linux: where the cursor was put by the last recentering (screen) */
++    int e72_dir;            /*!< e72-linux: its course then */
++    int e72_drawn;          /*!< e72-linux: e72_pnt and e72_dir are set */
+ };
+ 
+ struct navit {
+@@ -3197,6 +3200,32 @@
+  * @param this_ The navit object
+  * @param nv The {@code navit_vehicle} which reported a new position
+  */
++/*
++ * e72-linux: the map is drawn again for a new position only when the vehicle moved E72_MOVE_PX on the screen since
++ * the last recentering, or turned E72_TURN_DEG while the map follows its course; otherwise only the cursor moves.
++ * Drawing the whole map takes about 0.8 s on the E72 (600 MHz, no GPU): with a position every second, a vehicle
++ * that did not move kept the processor 80 % busy.
++ */
++#define E72_MOVE_PX 6
++#define E72_TURN_DEG 10
++static int e72_vehicle_moved(struct navit *this_, struct navit_vehicle *nv, struct point *pnt) {
++    int dx, dy, dd;
++    if (!nv->e72_drawn)
++        return 1;
++    dx = pnt->x - nv->e72_pnt.x;
++    dy = pnt->y - nv->e72_pnt.y;
++    if (dx * dx + dy * dy >= E72_MOVE_PX * E72_MOVE_PX)
++        return 1;
++    if (this_->orientation == -1) {
++        dd = abs(nv->dir - nv->e72_dir) % 360;
++        if (dd > 180)
++            dd = 360 - dd;
++        if (dd >= E72_TURN_DEG)
++            return 1;
++    }
++    return 0;
++}
++
+ static void navit_vehicle_update_position(struct navit *this_, struct navit_vehicle *nv) {
+     struct attr attr_valid, attr_dir, attr_speed, attr_pos;
+     struct pcoord cursor_pc;
+@@ -3258,9 +3287,14 @@
+ 
+         transform(this_->trans_cursor, pro, &nv->coord, &cursor_pnt, 1, 0, 0, NULL);
+         if (this_->button_pressed != 1 && this_->follow_cursor && nv->follow_curr <= nv->follow &&
+-                (nv->follow_curr == 1 || !transform_within_border(this_->trans_cursor, &cursor_pnt, this_->border)))
++                (nv->follow_curr == 1 || !transform_within_border(this_->trans_cursor, &cursor_pnt, this_->border)) &&
++                (e72_vehicle_moved(this_, nv, &cursor_pnt)
++                 || !transform_within_border(this_->trans_cursor, &cursor_pnt, this_->border))) {
+             navit_set_center_cursor_draw(this_);
+-        else
++            transform(this_->trans, pro, &nv->coord, &nv->e72_pnt, 1, 0, 0, NULL);
++            nv->e72_dir = nv->dir;
++            nv->e72_drawn = 1;
++        } else
+             navit_vehicle_draw(this_, nv, pnt);
+ 
+         if (nv->follow_curr > 1)

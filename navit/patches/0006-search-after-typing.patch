@@ -1,0 +1,67 @@
+--- a/navit/gui/internal/gui_internal_search.c	2026-12-11 16:45:17.147878864 +0200
++++ b/navit/gui/internal/gui_internal_search.c	2026-12-11 16:45:17.160054236 +0200
+@@ -48,7 +48,35 @@
+     gui_internal_search(this,_("House number"),"House number",0);
+ }
+ 
++/*
++ * e72-linux: a search starts E72_SEARCH_DELAY ms after the last key, not with every key. Each search goes through
++ * all the towns or streets of the country (thousands in a 600 MHz phone's maps, a second or more): with one per
++ * key the letters lagged behind the typing. The text shows at once; the results come after the pause.
++ */
++#define E72_SEARCH_DELAY 500
++static struct event_timeout *e72_search_to;
++static struct callback *e72_search_cb;
++static struct gui_priv *e72_search_this;
++static struct widget *e72_search_wm;
++static void gui_internal_search_changed_do(struct gui_priv *this, struct widget *wm);
++
++static void e72_search_fire(void) {
++    e72_search_to = NULL;
++    if (e72_search_this && e72_search_wm)
++        gui_internal_search_changed_do(e72_search_this, e72_search_wm);
++}
++
++static void e72_search_cancel(void) {
++    if (e72_search_to) {
++        event_remove_timeout(e72_search_to);
++        e72_search_to = NULL;
++    }
++    e72_search_this = NULL;
++    e72_search_wm = NULL;
++}
++
+ void gui_internal_search_idle_end(struct gui_priv *this) {
++    e72_search_cancel();    /* the menu changes (back, a new one, the map): its search field may be gone */
+     if (this->idle) {
+         event_remove_idle(this->idle);
+         this->idle=NULL;
+@@ -408,8 +436,28 @@
+ static void gui_internal_search_changed(struct gui_priv *this, struct widget *wm, void *data) {
+     GList *l;
+     struct widget *search_list=gui_internal_menu_data(this)->search_list;
++
++    gui_internal_search_idle_end(this);     /* the search of the text before, and a pending start */
++    gui_internal_widget_table_clear(this, search_list);
++    if (wm->text && g_utf8_strlen(wm->text, -1) > 0) {
++        if (!e72_search_cb)
++            e72_search_cb = callback_new_0(callback_cast(e72_search_fire));
++        e72_search_this = this;
++        e72_search_wm = wm;
++        e72_search_to = event_add_timeout(E72_SEARCH_DELAY, 0, e72_search_cb);
++    } else
++        gui_internal_highlight_possible_keys(this, "");
++    l=g_list_last(this->root.children);
++    gui_internal_widget_render(this, l->data);
++}
++
++static void gui_internal_search_changed_do(struct gui_priv *this, struct widget *wm) {
++    GList *l;
++    struct widget *search_list=gui_internal_menu_data(this)->search_list;
+     void *param=(void *)3;
+ 
++    e72_search_this = NULL;
++    e72_search_wm = NULL;
+     gui_internal_widget_table_clear(this, search_list);
+     possible_keys_incremental_search[0]='\0';
+ 

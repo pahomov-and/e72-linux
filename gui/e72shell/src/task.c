@@ -220,7 +220,7 @@ static int fg_wait(pid_t pid, const app_t * a, int * status) {
 	cpu_set_active(a->cpu);   /* the program's CPU mode while it runs */
 	if(tp == OFN_POINTER || tp == OFN_ARROWS) ofn_uinput_open();
 	int st = 0, sms_seen = sms_unread(), how = FG_EXITED;
-	uint32_t term_at = 0, polled = 0, sms_at = 0;
+	uint32_t term_at = 0, polled = 0, sms_at = 0, screen_at = 0;
 	while(pid > 0) {
 		pid_t r = waitpid(pid, &st, WNOHANG);
 		if(r == pid || (r < 0 && errno != EINTR)) break;
@@ -258,6 +258,11 @@ static int fg_wait(pid_t pid, const app_t * a, int * status) {
 			int n = sms_unread();
 			if(n > sms_seen) { phone_vibrate(300); shell_wake_lights(); }
 			sms_seen = n;
+		}
+		/* X-E72-Screen=on: activity for e72-lights every 4 s, below the shortest dimming time Settings offer */
+		if(a->screen_on && now - screen_at >= 4000) {
+			screen_at = now;
+			shell_wake_lights();
 		}
 		ofn_io(ofn_none);
 		if(term_at && lv_tick_get() - term_at > 2000) kill(-pid, SIGKILL);
@@ -324,6 +329,9 @@ void task_run(const app_t * a) {
 		int lf = open("/tmp/e72shell-apps.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
 		if(lf >= 0) { dup2(lf, 1); dup2(lf, 2); }
 		signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
+		/* the trackpad's mode for the program (X-E72-Trackpad): the SDL driver (e72fb) makes the navi centre
+		 * Enter in arrows mode, a click in pointer mode */
+		setenv("E72_TRACKPAD", a->trackpad == OFN_POINTER ? "pointer" : a->trackpad == OFN_ARROWS ? "arrows" : "off", 1);
 		execl("/bin/sh", "sh", "-c", a->exec, (char *)NULL);
 		_exit(127);
 	}

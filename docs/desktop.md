@@ -109,6 +109,9 @@ keyboard only. Measured: LVGL uses ~10 % CPU and 2.2 MB RAM (see `docs/gui-lvgl-
   Shift/Ctrl/Alt, Fn+arrows = PgUp/PgDn/Home/End), mouse = "E72 optical navi" (uinput from e72shell),
   Navi center (scan 60) = left button, keyboard Enter (scan 42) = Enter; a one-shot Shift before Space
   stays Shift+Space (the layout switch); Sym tapped alone = the Menu key (held: Fn). Sound: dummy.
+  e72shell tells the program its trackpad mode (`E72_TRACKPAD`, from `X-E72-Trackpad`): the navi centre clicks
+  only in pointer mode, otherwise it is Enter; in arrows mode the slides come as arrow keys on the navi device
+  (before, a full-screen SDL program in arrows mode got neither: the centre waited for a click).
   A key released within 30 ms of its press (a tap during a slow frame, `e72key`) is released at a later
   pump: sdl12-compat (1.2.76, its main branch too) holds a key without text back until the next event, and on
   that key's own release checks its key repeat before it lets the press out, so the press started a repeat that
@@ -139,6 +142,7 @@ Categories=System;
 X-E72-Builtin=wifi               ; built-in e72shell application instead of Exec (optional)
 X-E72-Trackpad=pointer           ; trackpad: pointer (mouse), arrows (arrow keys), off; without the key — off
 X-E72-CPU=high                   ; CPU frequency while the program runs: low|mid|high|auto|keep; without the key — same as the desktop
+X-E72-Screen=on                  ; the screen does not dim while the program is in front (e72shell wakes e72-lights every 4 s)
 X-E72-Cwd=/root                  ; working directory (Path= works too)
 X-E72-Folder=Games               ; the folder on the home screen (Categories=Game; also puts it into Games)
 X-E72-Font=4x6                   ; terminal font of the tab: 4x6, 5x8, 6x10, 6x12, 8x14, 8x16
@@ -517,22 +521,44 @@ The Mail shortcut (`apps/mail.desktop`, after Messages; Mail accounts next to it
 
 ## Navigation (done, `navit/`, `rootfs/overlay/usr/bin/e72-navit`, 2026-12-11)
 
-The Navigation shortcut (`apps/navit.desktop`, after GPS; the trackpad as a pointer, high CPU) runs `e72-navit`:
+The Navigation shortcut (`apps/navit.desktop`, after GPS; the trackpad off: no slides, its centre is Enter; high
+CPU; the screen stays on) runs `e72-navit`:
 **Navit 0.5.6** full-screen through e72-sdl (SDL 1.2 graphics on sdl12-compat), offline OpenStreetMap maps,
-routes by car (fastest, shortest), bicycle or on foot, spoken turns.
+routes by car (fastest, shortest), bicycle or on foot. Silent: spoken turns only with `~/.navit/voice`
+(`touch ~/.navit/voice`).
 
 - **Build:** `./build.sh navit` → `navit/make.sh`: the GitHub release (sha256 checked), `navit/patches/`, then
   `navit/build.sh` in an x86_64 Alpine 3.24 container: clang cross-compiles for armhf against an Alpine armhf
   sysroot (SDL graphics, internal GUI, FreeType, binfile maps, NMEA from a file, speech through a command; no
   GTK/Qt/OpenGL/D-Bus), and maptool is built for the PC. `CMAKE_ENABLE_EXPORTS`: with the 3.5 policies CMake
-  no longer exports the program's symbols and the plugins would not load. The result (13 MB) goes into the
+  no longer exports the program's symbols and the plugins would not load. `-fno-delete-null-pointer-checks
+  -fno-strict-aliasing -fwrapv`: the code leans on what C leaves undefined (`&p->field` with `p` NULL in
+  `search.c`); with clang's `-Os` the town search found nothing (any print added to `search.c` made it work). The
+  result (13 MB) goes into the
   rootfs by `mkrootfs.sh`; the phone needs `sdl_image` and `espeak-ng` (`rootfs/packages.txt`).
 - **Patches:** `0001` Navit opens its NMEA source again every 5 s while it is missing (the location service makes
   `/dev/gps0` anew when it restarts); `0002` coordinates are read with strtod: musl's sscanf, as C asks, takes
   the E of `9.5090E` for an exponent and fails, the longitude stayed unset and Navit stopped on an assertion
   when it was set as the destination; `0003` the E72 keyboard: Shift+Space switches between the Latin and the
-  Ukrainian layout (the letters printed on the keys, as e72shell and NetSurf; Alt gives ї, ґ, ...), and any
-  Unicode character is passed on (the stock code dropped everything above ASCII).
+  Ukrainian layout (the letters printed on the keys, as e72shell and NetSurf; Alt gives ї, ґ, ...; a "UA" badge
+  in the flag's colours in the top right corner while it is on, a grey "EN" for 1.5 s after switching back), and any
+  Unicode character is passed on (the stock code dropped everything above ASCII); `0004` the map is drawn again
+  for a new position only when the vehicle moved 6 px on the screen or turned 10° (the map following the course):
+  a whole map takes ~0.8 s here, and a vehicle standing still kept the processor 80 % busy (now ~1.5 %); `0005`
+  the speech command through fork (musl does not define `_POSIX_C_SOURCE`: it ran through a blocking `system()`);
+  `0006` a search starts 0.5 s after the last key, not with every key (each one goes through thousands of towns
+  or streets: the letters lagged); `0007` an arrow moves the map by a quarter of the screen (it was half).
+- **For the small screen:** `autozoom_min="24"` (standing or walking a few blocks; Navit's 7 drew a street 100 px
+  wide); the route is a blue line on top of the streets, narrower than they are (3–20 px, 40 and 64 at the two
+  closest orders; Navit drew it under the streets as a band up to 530 px wide, and narrowed to a street's width
+  it hid under motorways); on the map: the next turn's street across the top, the turn and its distance on the left,
+  what is left and the arrival time at the bottom, the speed; no zoom buttons (no pointer).
+- **Speed** (one zoom / pan series on the phone, CPU ticks): Car with five maps 749; without antialiasing 727;
+  Car-simple 631; Car with the Estonia map only 547; Car without the POI layers, one map 176 in practice (most
+  steps 0.7 s). So: the POI icons and labels are off in Car and Car-dark (Settings → Display → Layers turns them
+  on), and `e72-navit` turns on only the maps whose frame (`<name>.bbox` of `navit/maps.sh`, from Geofabrik's
+  `.poly`) holds the location service's position (none or outside all frames: all on; Settings → Maps turns the
+  others on for a route abroad). In Car-dark the route was `#15121c`, nearly black on the night map: blue.
 - **Configuration** (`navit/navit.xml` → `/usr/share/navit/navit.xml`; Navit's own as `navit.xml.dist`; a
   `~/.navit/navit.xml` replaces it): SDL 320×240 32 bpp, the internal GUI's small profile without the on-screen
   keyboard, on the map the next turn and the distance to it, the street, what is left and the arrival time
@@ -541,21 +567,29 @@ routes by car (fastest, shortest), bicycle or on foot, spoken turns.
   pedestrian (Settings → Vehicle). The SDL graphics do not scale images: the plain `<name>.png` icons over
   64 px (a 200×200 government building covered half the screen) are replaced by their 32×32 version, the SVGs
   (SDL_image 1.2 cannot read them) are dropped.
-- **`e72-navit`** writes `~/.navit/e72/`: one `map-N.xml` per `*.bin` in `/card/maps` and `/var/lib/navit/maps`
+- **`e72-navit`** writes `~/.navit/e72/`: one `map-N.xml` per `*.bin` in `/data/maps`, `/card/maps` and `/var/lib/navit/maps`
   (Navit's binfile map takes only the first file of a wildcard), `speech.xml` (espeak-ng in the desktop's
-  language; Navit passes the text as one argument, no shell). `LANG` = the desktop's language with the country of
+  language; Navit passes the text as one argument, no shell; `active="0"` — Navit runs nothing — unless
+  `~/.navit/voice` exists). `LANG` = the desktop's language with the country of
   the network: `e72-cellpos country` (the serving cell's MCC → ISO code) — Navit searches towns in that country
   first (its tracking gives no country); without a cell en_US / uk_UA.
-- **Keys:** arrows move the map or the highlight in a menu, Enter opens the menu (or a click with the trackpad),
-  Esc goes back, Fn+Up / Fn+Down zoom out / in; in a text field Shift+Space switches the layout.
+- **Keys:** arrows move the map or the highlight in a menu, Enter (or the trackpad's centre) opens the menu /
+  chooses, Esc goes back, Fn+Up / Fn+Down zoom out / in; in a text field Shift+Space switches
+  the layout.
+- **An address:** Enter → Actions → Town; type the start of the name, the list comes in 1–3 s; Enter highlights
+  the first result (↓ / ↑ another), Enter opens it → Streets → the same → House numbers (digits with Fn, as
+  printed on the keys) → the same → Set as destination. In a menu the first ↓ highlights its first item.
 - **Maps:** `navit/maps.sh <Geofabrik path> [name]` on the PC: the extract (`.md5` checked) into
   `$E72_VAR/dl/maps/`, maptool in the Alpine container → `$E72_VAR/out/navit-maps/<name>.bin`; copy it to
-  `/card/maps/` on the phone. Liechtenstein: 3.4 MB extract → 2.7 MB map in 4 s.
+  `/data/maps/` (the card's exFAT data partition: from any computer, `rootfs/sd-data.sh` copies them) or
+  `/card/maps/`. Liechtenstein: 3.4 MB extract → 2.7 MB map in 4 s.
 - **Checked on the phone (Liechtenstein, a demo vehicle):** the map draws, zoom, menus, town search ("V" →
   Vaduz, Valüna-Säss, ...; Latin input matches only Latin names: Navit has no Cyrillic transliteration),
   coordinates as the destination, a route by car with guidance (next turn, 2.8 km, arrival time, 40 km/h);
-  the real configuration reads `/dev/gps0`. Navit: 9–14 MB RSS, ~1% CPU idle on the map. Not yet: a drive or
-  walk with a GPS fix, the voice heard on the road, a large map (a country) for speed and memory.
+  the real configuration reads `/dev/gps0`. **Estonia (98 MB map), a demo vehicle in Tartu:** 12–17 MB RSS;
+  standing ~1.5 % CPU, driving at 40 km/h with a route ~58 % (a redraw every second). Maps made on 2026-12-11:
+  Estonia 103 MB, Latvia 114, Lithuania 211, Ukraine 803, Poland 1.77 GB (41 min on the PC). Not yet: a drive
+  or walk with a GPS fix.
 
 ## Battery charge limit (2026-12-06)
 
