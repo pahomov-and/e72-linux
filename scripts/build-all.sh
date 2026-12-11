@@ -450,7 +450,7 @@ step_cell() {
 	local CC=(arm-linux-gnueabi-gcc -static -fno-pie -no-pie -O2 -march=armv6kz -marm -Wall)
 	"${CC[@]}" -I "$S/sim" -DE72_FW091004 -pthread -o "$C/e72rt" "$S/sim/e5rt-sim.c" "$S/sim/sim_runtime.c" \
 		"$S/sim/os_timer_runtime.c" "$S/sim/identity_runtime.c" "$S/sim/kasumi_runtime.c" "$S/sim/meas_tap.c" \
-		"$S/sim/e72rr.c"   # flight recorder: records the firmware inputs, replays under qemu (cell/0016)
+		"$S/sim/e72rr.c" "$S/sim/gps_runtime.c"   # e72rr.c: flight recorder (cell/0016); gps_runtime.c: the GPS
 	for p in pnping e5gprs; do "${CC[@]}" -o "$C/$p" "$S/$p.c"; done
 	# sound (audio/: ours, GPL-2.0, the E6 audio.c protocol): e72pcm, the PCM test through the DSP ring that
 	# e72shell's Sound test runs; e72-audiod, ALSA (snd-aloop) -> the DSP ring, started by
